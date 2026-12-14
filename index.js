@@ -1,6 +1,7 @@
 const authentication = require('./authentication');
 
 const newVerification = require('./triggers/new_verification');
+const newReview = require('./triggers/new_review');
 const verifyClaim = require('./creates/verify_claim');
 const assess = require('./creates/assess');
 const extractClaims = require('./creates/extract_claims');
@@ -30,6 +31,7 @@ module.exports = {
   },
 
   triggers: {
+    [newReview.key]: newReview,
     [newVerification.key]: newVerification,
   },
 

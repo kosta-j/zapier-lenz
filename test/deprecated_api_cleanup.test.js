@@ -431,6 +431,10 @@ describe('Phase 4: repo-local endpoint ratchet (targeting Zapier 5.0)', () => {
     'creates/review_draft.js',
     'creates/check_statements.js',
     'creates/extract_claims.js',
+    'triggers/new_review.js',
+    'searches/find_review.js',
+    'searches/find_check.js',
+    'lib/find.js',
     'authentication.js',
     'client.js',
     'lib/shapes.js',
@@ -475,12 +479,20 @@ describe('Phase 4: repo-local endpoint ratchet (targeting Zapier 5.0)', () => {
     }
   });
 
-  it('every file under creates/ and triggers/ is either canonical or in the explicit legacy allowlist', () => {
+  it('every file under creates/, triggers/ and searches/ is either canonical or in the explicit legacy allowlist', () => {
     const allActionFiles = [
       ...fs.readdirSync(path.join(ROOT, 'creates')).map((f) => `creates/${f}`),
       ...fs.readdirSync(path.join(ROOT, 'triggers')).map((f) => `triggers/${f}`),
+      ...fs.readdirSync(path.join(ROOT, 'searches')).map((f) => `searches/${f}`),
     ];
-    const knownCanonical = new Set(['creates/review_draft.js', 'creates/check_statements.js', 'creates/extract_claims.js']);
+    const knownCanonical = new Set([
+      'creates/review_draft.js',
+      'creates/check_statements.js',
+      'creates/extract_claims.js',
+      'triggers/new_review.js',
+      'searches/find_review.js',
+      'searches/find_check.js',
+    ]);
     for (const rel of allActionFiles) {
       expect(knownCanonical.has(rel) || LEGACY_ENDPOINT_ALLOWLIST.has(rel)).toBe(true);
     }
