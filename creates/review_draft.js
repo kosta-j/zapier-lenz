@@ -47,6 +47,16 @@ const {
 // the full review.
 
 const ACTION_LABEL = 'Review a Draft';
+const MAX_CONTEXT_CHARS = 1500;
+const MAX_EXCLUDE_SOURCES = 20;
+
+const parseExcludeSources = (raw) =>
+  Array.isArray(raw)
+    ? raw
+        .map((s) => (typeof s === 'string' ? s.trim() : ''))
+        .filter(Boolean)
+        .sort()
+    : [];
 
 const LEGACY_ISSUE_VERDICT = {
   Accurate: 'True',
@@ -325,7 +335,9 @@ const fromSignedReview = (bundle) => {
 const reviewInput = (bundle) => {
   const input = bundle.inputData || {};
   const supplied = mapSuppliedSources(input.supplied_sources);
+  const excludeSources = parseExcludeSources(input.exclude_sources);
   const maxChecks = checksLimit(input.max_checks ?? input.maxChecks);
+  const trimmedContext = typeof input.context === 'string' ? input.context.trim() : '';
   const suggestEdits =
     input.suggest_edits === true ||
     input.suggest_edits === 'true' ||
@@ -337,6 +349,7 @@ const reviewInput = (bundle) => {
   // disable fact checks too).
   const res = {
     text: input.text,
+    ...(trimmedContext ? { context: trimmedContext } : {}),
     language: input.language || undefined,
     maxChecks: maxChecks !== undefined ? maxChecks : DEFAULT_MAX_CHECKS,
     ...(suggestEdits ? { suggestEdits: true } : {}),
@@ -344,6 +357,9 @@ const reviewInput = (bundle) => {
   };
   if (supplied.length > 0) {
     res.supplied_sources = supplied;
+  }
+  if (excludeSources.length > 0) {
+    res.exclude_sources = excludeSources;
   }
   return res;
 };
@@ -372,6 +388,12 @@ const reviewKey = (z, bundle, input, callbackUrl) => {
   ];
   if (input.startPage !== undefined || input.endPage !== undefined) {
     parts.push(input.startPage ?? '', input.endPage ?? '');
+  }
+  if (input.context) {
+    parts.push(`ctx:${input.context}`);
+  }
+  if (Array.isArray(input.exclude_sources) && input.exclude_sources.length > 0) {
+    parts.push(`excl:${JSON.stringify([...input.exclude_sources].sort())}`);
   }
   return replayKey(z, bundle, parts, HOUR_MS);
 };
@@ -402,6 +424,29 @@ const perform = async (z, bundle) => {
   }
 
   const pageRange = parsePdfPageRange(z, inputData, { hasFile, isSample });
+
+  const failInput = (msg) => {
+    if (isSample) {
+      throw new z.errors.Error(msg, 'InvalidInput', 400);
+    }
+    throw new z.errors.HaltedError(msg);
+  };
+
+  const trimmedContext = typeof inputData.context === 'string' ? inputData.context.trim() : '';
+  if (trimmedContext) {
+    if (hasFile) {
+      failInput('Context is only supported for Text reviews, not File uploads.');
+    }
+    const contextLen = Array.from(trimmedContext).length;
+    if (contextLen > MAX_CONTEXT_CHARS) {
+      failInput(`Context can be at most ${MAX_CONTEXT_CHARS} characters, got ${contextLen}.`);
+    }
+  }
+
+  const excludeSources = parseExcludeSources(inputData.exclude_sources);
+  if (excludeSources.length > MAX_EXCLUDE_SOURCES) {
+    failInput(`Exclude Sources accepts at most ${MAX_EXCLUDE_SOURCES} entries, got ${excludeSources.length}.`);
+  }
 
   // Editor testing never runs a real two-to-four-minute review and never
   // spends credits: only the free webhook-secret check, then the sample.
@@ -448,6 +493,7 @@ const perform = async (z, bundle) => {
           suggestEdits: input.suggestEdits,
           visibility: input.visibility,
           suppliedSources: input.supplied_sources,
+          ...(input.exclude_sources ? { excludeSources: input.exclude_sources } : {}),
           ...(pageRange.startPage !== undefined ? { startPage: pageRange.startPage } : {}),
           ...(pageRange.endPage !== undefined ? { endPage: pageRange.endPage } : {}),
         },
@@ -573,6 +619,23 @@ module.exports = {
         ],
         helpText:
           'Who can open this review and any full reports it creates on lenz.io. Leave blank for Private. Unlisted makes their Workbench links readable by anyone with the link, never listed publicly.',
+      },
+      {
+        key: 'context',
+        label: 'Context',
+        type: 'text',
+        required: false,
+        helpText:
+          'Optional brief surrounding text or title (up to 1,500 characters; Text reviews only, not File uploads) used only to disambiguate subjects and pronouns in the draft — not extracted, checked, or treated as evidence. To provide reference documents as evidence, use Supplied Sources below.',
+      },
+      {
+        key: 'exclude_sources',
+        label: 'Exclude Sources',
+        type: 'string',
+        list: true,
+        required: false,
+        helpText:
+          'Optional HTTP(S) URLs, DOIs, or bare domains (e.g. example.com, up to 20) to exclude from fact search evidence (supported for both Text reviews and File uploads; citations still inspect the cited page itself).',
       },
       suppliedSourcesField(),
     ],

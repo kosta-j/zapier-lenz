@@ -91,6 +91,9 @@ const shapeExtraction = (result) => {
 // longer focus is rejected with a 422, never truncated"). Measuring the raw
 // string instead would refuse a focus the server would have accepted.
 const MAX_FOCUS_CHARS = 300;
+const MAX_CONTEXT_CHARS = 1500;
+
+const isBareHttpUrl = (text) => /^https?:\/\/\S+$/i.test(String(text || '').trim());
 
 // Collapse runs of whitespace to single spaces and trim, so the length we
 // check is the length the server checks, and so two spellings of the same
@@ -188,6 +191,27 @@ const perform = async (z, bundle) => {
 
   const pageRange = parsePdfPageRange(z, inputData, { hasFile, isSample });
 
+  const bareUrl = hasText && isBareHttpUrl(rawText);
+  const trimmedContext = typeof inputData.context === 'string' ? inputData.context.trim() : '';
+  if (trimmedContext) {
+    const failInput = (msg) => {
+      if (isSample) {
+        throw new z.errors.Error(msg, 'InvalidInput', 422);
+      }
+      throw new z.errors.HaltedError(msg);
+    };
+    if (hasFile) {
+      failInput('Context is only supported for Text extractions, not File uploads.');
+    }
+    if (bareUrl) {
+      failInput('Context is only supported for Text extractions, not bare URLs.');
+    }
+    const contextLen = Array.from(trimmedContext).length;
+    if (contextLen > MAX_CONTEXT_CHARS) {
+      failInput(`Context can be at most ${MAX_CONTEXT_CHARS} characters, got ${contextLen}.`);
+    }
+  }
+
   if (isSample) {
     // Copied, not returned by reference — see the same note in
     // creates/assess.js and creates/verify_claim.js.
@@ -236,11 +260,34 @@ const perform = async (z, bundle) => {
     }
   }
 
+  // Mutable bare-URL extractions omit the hourly replayKey so client.extract
+  // mints a fresh per-call key and re-extracting an updated URL within an hour
+  // never returns a stale cached response. Text extractions encode fields as a
+  // JSON tuple so embedded delimiters in focus/context cannot collide.
+  const idempotencyKey = bareUrl
+    ? undefined
+    : replayKey(
+        z,
+        bundle,
+        [
+          'extract',
+          JSON.stringify([
+            rawText,
+            inputData.language || '',
+            focus || '',
+            ...(trimmedContext ? [trimmedContext] : []),
+          ]),
+        ],
+        HOUR_MS,
+      );
+
   return client
     .extract({
       text: rawText,
+      ...(trimmedContext ? { context: trimmedContext } : {}),
       language: inputData.language || undefined,
       focus: focus || undefined,
+      ...(idempotencyKey ? { idempotencyKey } : {}),
       // Pinned per call. Since lenz-io 2.13.0 `extract` waits
       // `max(client timeoutMs, 90s)` unless the call says otherwise — right
       // for a script, where the slowest page reads take 30-60s and a client
@@ -310,6 +357,14 @@ module.exports = {
         required: false,
         helpText:
           'Optional hint that narrows the result to the statements it describes, e.g. "pricing and headcount". At most 300 characters, at no extra check cost. It only SELECTS from the statements Lenz already found — it cannot add a statement, reword one, or change what counts as a statement. When nothing matches, Status comes back as "no_match" with an empty list; the unfocused statements are never substituted.',
+      },
+      {
+        key: 'context',
+        label: 'Context',
+        type: 'text',
+        required: false,
+        helpText:
+          'Optional brief surrounding text or title (up to 1,500 characters; Text extractions only, not File uploads or bare URLs) used only to disambiguate subjects and pronouns in the text — not extracted or treated as evidence.',
       },
     ],
     perform,
