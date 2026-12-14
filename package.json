@@ -37,6 +37,7 @@
     "collectCoverageFrom": [
       "creates/**/*.js",
       "triggers/**/*.js",
+      "searches/**/*.js",
       "lib/**/*.js",
       "authentication.js",
       "client.js"
