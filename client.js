@@ -1,5 +1,6 @@
 'use strict';
 
+const crypto = require('node:crypto');
 const { Lenz, VERSION: SDK_VERSION } = require('lenz-io');
 
 const { extractFileWithZapier, reviewFileWithZapier } = require('./lib/upload');
@@ -135,6 +136,43 @@ const lenzClient = (bundle) => {
       });
   }
 
+  // POST /extract with canonical `context` forwarding. lenz-io 3.6's
+  // `extract()` allowlists fields and drops `context`.
+  if (!own('extract')) {
+    client.extract = async (input = {}, options = {}) => {
+      const {
+        text,
+        context,
+        language,
+        focus,
+        locate,
+        idempotencyKey,
+        idempotency,
+        timeoutMs,
+      } = input;
+      const body = { text };
+      if (typeof context === 'string' && context.trim()) body.context = context.trim();
+      if (language) body.language = language;
+      if (focus) body.focus = focus;
+      if (locate !== undefined) body.locate = locate;
+      const headers = {};
+      const idemKey = idempotencyKey ?? options.idempotencyKey;
+      if (idemKey) {
+        headers['Idempotency-Key'] = idemKey;
+      } else if (idempotency !== false) {
+        headers['Idempotency-Key'] = crypto.randomUUID().replace(/-/g, '');
+      }
+      const effectiveTimeoutMs = options.timeoutMs ?? timeoutMs ?? CALL_TIMEOUT_MS;
+      return client.request({
+        method: 'POST',
+        path: '/extract',
+        json: body,
+        headers,
+        timeoutMs: effectiveTimeoutMs,
+      });
+    };
+  }
+
   // POST /review with the canonical top-level `max_checks` and
   // `suggest_edits`. lenz-io 3.6's `review()` sends only the deprecated
   // `escalate` policy, which caps the fact checks alone and never runs the
@@ -151,6 +189,8 @@ const lenzClient = (bundle) => {
         suggestEdits,
         supplied_sources,
         suppliedSources,
+        exclude_sources,
+        excludeSources,
         idempotencyKey,
       } = input;
       const body = { text, visibility: visibility || 'private' };
@@ -161,6 +201,8 @@ const lenzClient = (bundle) => {
       if (suggestEdits) body.suggest_edits = true;
       const sources = suppliedSources || supplied_sources;
       if (Array.isArray(sources) && sources.length) body.supplied_sources = sources;
+      const excluded = excludeSources || exclude_sources;
+      if (Array.isArray(excluded) && excluded.length) body.exclude_sources = excluded;
       const headers = {};
       const idemKey = idempotencyKey || options.idempotencyKey;
       if (idemKey) headers['Idempotency-Key'] = idemKey;

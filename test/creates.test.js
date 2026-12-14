@@ -2357,3 +2357,361 @@ describe('creates.review_draft context', () => {
     }
   });
 });
+
+describe('creates.review_draft exclude_sources', () => {
+  it('trims exclude_sources, omits when blank, and uses sorted conditional reviewKey parity', async () => {
+    const client = mockClient({
+      review: jest.fn().mockResolvedValue({ review_id: 'rev_excl_1', status: 'queued' }),
+    });
+    LenzClient.mockImplementation(() => client);
+
+    const run = (inputData) =>
+      appTester(App.creates.review_draft.operation.perform, {
+        authData: { access_token: 'lenz_good' },
+        inputData,
+        meta: { zap: { id: 42 } },
+      });
+
+    await run({ text: 'Revenue grew 12% in Q4.' });
+    await run({ text: 'Revenue grew 12% in Q4.', exclude_sources: ['   ', ''] });
+    await run({
+      text: 'Revenue grew 12% in Q4.',
+      exclude_sources: ['  b.com  ', '', 'a.com'],
+    });
+    await run({
+      text: 'Revenue grew 12% in Q4.',
+      exclude_sources: ['a.com', 'b.com'],
+    });
+    await run({
+      text: 'Revenue grew 12% in Q4.',
+      exclude_sources: ['c.com'],
+    });
+
+    const calls = client.review.mock.calls.map(([arg]) => arg);
+    expect(calls[0]).not.toHaveProperty('exclude_sources');
+    expect(calls[1]).not.toHaveProperty('exclude_sources');
+    // Normalized and sorted consistently for both payload and reviewKey.
+    expect(calls[2].exclude_sources).toEqual(['a.com', 'b.com']);
+    expect(calls[3].exclude_sources).toEqual(['a.com', 'b.com']);
+    expect(calls[4].exclude_sources).toEqual(['c.com']);
+
+    expect(calls[1].idempotencyKey).toBe(calls[0].idempotencyKey);
+    expect(calls[2].idempotencyKey).not.toBe(calls[0].idempotencyKey);
+    expect(calls[3].idempotencyKey).toBe(calls[2].idempotencyKey);
+    expect(calls[4].idempotencyKey).not.toBe(calls[2].idempotencyKey);
+  });
+
+  it('forwards excludeSources on file mode and omits when blank', async () => {
+    const dns = require('node:dns');
+    const dnsSpy = jest
+      .spyOn(dns.promises, 'lookup')
+      .mockResolvedValue([{ address: '93.184.216.34', family: 4 }]);
+    const mockFetch = jest.fn().mockImplementation(async () =>
+      new Response(Buffer.from('%PDF-1.4 content'), {
+        status: 200,
+        headers: { 'Content-Type': 'application/pdf', 'Content-Disposition': 'attachment; filename="report.pdf"' },
+      }),
+    );
+    const client = mockClient({
+      reviewFile: jest.fn().mockResolvedValue({ review_id: 'rev_file_excl', status: 'queued' }),
+    });
+    LenzClient.mockImplementation(() => client);
+
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = mockFetch;
+    try {
+      await appTester(App.creates.review_draft.operation.perform, {
+        authData: { access_token: 'lenz_good' },
+        inputData: {
+          file: 'https://example.com/report.pdf',
+          exclude_sources: ['  acme.com  ', 'https://example.com/self'],
+        },
+        meta: { zap: { id: 7 } },
+      });
+      await appTester(App.creates.review_draft.operation.perform, {
+        authData: { access_token: 'lenz_good' },
+        inputData: {
+          file: 'https://example.com/report.pdf',
+          exclude_sources: ['   '],
+        },
+        meta: { zap: { id: 7 } },
+      });
+      expect(dnsSpy).toHaveBeenCalledWith('example.com', { all: true });
+      expect(client.reviewFile).toHaveBeenCalledTimes(2);
+      expect(client.reviewFile.mock.calls[0][0].excludeSources).toEqual([
+        'acme.com',
+        'https://example.com/self',
+      ]);
+      expect(client.reviewFile.mock.calls[1][0]).not.toHaveProperty('excludeSources');
+      expect(client.reviewFile.mock.calls[0][0].idempotencyKey).not.toBe(
+        client.reviewFile.mock.calls[1][0].idempotencyKey,
+      );
+    } finally {
+      dnsSpy.mockRestore();
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it('accepts 20 entries and rejects >20 entries before any download or API call', async () => {
+    const mockFetch = jest.fn();
+    const client = mockClient({
+      review: jest.fn().mockResolvedValue({ review_id: 'rev_20', status: 'queued' }),
+      reviewFile: jest.fn(),
+    });
+    LenzClient.mockImplementation(() => client);
+
+    const twenty = Array.from({ length: 20 }, (_, i) => `ex${i}.com`);
+    await appTester(App.creates.review_draft.operation.perform, {
+      authData: { access_token: 'lenz_good' },
+      inputData: { text: 'Draft text.', exclude_sources: twenty },
+    });
+    expect(client.review).toHaveBeenCalledTimes(1);
+    expect(client.review.mock.calls[0][0].exclude_sources).toHaveLength(20);
+
+    client.review.mockClear();
+    const twentyOne = Array.from({ length: 21 }, (_, i) => `ex${i}.com`);
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = mockFetch;
+    try {
+      const liveTextErr = await captureCreateError(App.creates.review_draft.operation.perform, {
+        authData: { access_token: 'lenz_good' },
+        inputData: { text: 'Draft text.', exclude_sources: twentyOne },
+      });
+      expect(liveTextErr.name).toBe('HaltedError');
+      expect(liveTextErr.message).toMatch(/Exclude Sources accepts at most 20 entries, got 21/);
+
+      const liveFileErr = await captureCreateError(App.creates.review_draft.operation.perform, {
+        authData: { access_token: 'lenz_good' },
+        inputData: { file: 'https://example.com/report.pdf', exclude_sources: twentyOne },
+      });
+      expect(liveFileErr.name).toBe('HaltedError');
+      expect(liveFileErr.message).toMatch(/Exclude Sources accepts at most 20 entries, got 21/);
+
+      const sampleErr = await captureCreateError(App.creates.review_draft.operation.perform, {
+        authData: { access_token: 'lenz_good' },
+        inputData: { text: 'Draft text.', exclude_sources: twentyOne },
+        meta: { isLoadingSample: true },
+      });
+      expect(sampleErr.name).toBe('AppError');
+      expect(sampleErr.message).toMatch(/Exclude Sources accepts at most 20 entries, got 21/);
+
+      expect(mockFetch).not.toHaveBeenCalled();
+      expect(client.review).not.toHaveBeenCalled();
+      expect(client.reviewFile).not.toHaveBeenCalled();
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+});
+
+describe('creates.extract_claims context', () => {
+  it('forwards trimmed context, omits blank context, and keeps conditional idempotencyKey parity', async () => {
+    const client = mockClient({
+      extract: jest.fn().mockResolvedValue({
+        status: 'ready',
+        statements: [{ statement: 'Acme Corp grew 12% in Q4.', positions: null }],
+      }),
+    });
+    LenzClient.mockImplementation(() => client);
+
+    const run = (inputData) =>
+      appTester(App.creates.extract_claims.operation.perform, {
+        authData: { access_token: 'lenz_good' },
+        inputData,
+        meta: { zap: { id: 55 } },
+      });
+
+    await run({ text: 'It grew 12% in Q4.' });
+    await run({ text: 'It grew 12% in Q4.', context: '   \n\t  ' });
+    await run({ text: 'It grew 12% in Q4.', context: '  Acme Corp Q4 2025 Earnings  ' });
+    await run({ text: 'It grew 12% in Q4.', context: 'Beta Corp Q4 2025 Earnings' });
+
+    const calls = client.extract.mock.calls.map(([arg]) => arg);
+    expect(calls[0]).not.toHaveProperty('context');
+    expect(calls[1]).not.toHaveProperty('context');
+    expect(calls[2].context).toBe('Acme Corp Q4 2025 Earnings');
+    expect(calls[3].context).toBe('Beta Corp Q4 2025 Earnings');
+
+    expect(calls[1].idempotencyKey).toBe(calls[0].idempotencyKey);
+    expect(calls[2].idempotencyKey).not.toBe(calls[0].idempotencyKey);
+    expect(calls[3].idempotencyKey).not.toBe(calls[2].idempotencyKey);
+  });
+
+  it('encodes replay-key fields unambiguously so focus delimiters never collide with context', async () => {
+    const client = mockClient({
+      extract: jest.fn().mockResolvedValue({
+        status: 'ready',
+        statements: [{ statement: 'Sales grew 12%.', positions: null }],
+      }),
+    });
+    LenzClient.mockImplementation(() => client);
+
+    const run = (inputData) =>
+      appTester(App.creates.extract_claims.operation.perform, {
+        authData: { access_token: 'lenz_good' },
+        inputData,
+        meta: { zap: { id: 56 } },
+      });
+
+    await run({ text: 'Sales grew 12%.', focus: 'sales|ctx:Q1' });
+    await run({ text: 'Sales grew 12%.', focus: 'sales', context: 'Q1' });
+
+    const [first, second] = client.extract.mock.calls.map(([arg]) => arg);
+    expect(first.idempotencyKey).toMatch(/^[0-9a-f]{64}$/);
+    expect(second.idempotencyKey).toMatch(/^[0-9a-f]{64}$/);
+    expect(first.idempotencyKey).not.toBe(second.idempotencyKey);
+  });
+
+  it('omits hourly replayKey for bare-URL extractions and rejects bare URL + non-empty context', async () => {
+    const client = mockClient({
+      extract: jest.fn().mockResolvedValue({
+        status: 'ready',
+        statements: [{ statement: 'Revenue grew 12%.', positions: null }],
+      }),
+    });
+    LenzClient.mockImplementation(() => client);
+
+    // Bare URL without context: omits idempotencyKey so client.extract mints a fresh key per call.
+    await appTester(App.creates.extract_claims.operation.perform, {
+      authData: { access_token: 'lenz_good' },
+      inputData: { text: 'https://example.com/article' },
+      meta: { zap: { id: 57 } },
+    });
+    expect(client.extract).toHaveBeenCalledTimes(1);
+    expect(client.extract.mock.calls[0][0]).not.toHaveProperty('idempotencyKey');
+
+    // Bare URL + non-empty context: rejected on both live run and editor sample before API call.
+    client.extract.mockClear();
+    for (const urlText of ['https://example.com/article', '  HTTP://EXAMPLE.COM/page  ']) {
+      const liveErr = await captureCreateError(App.creates.extract_claims.operation.perform, {
+        authData: { access_token: 'lenz_good' },
+        inputData: { text: urlText, context: 'Q4 Earnings' },
+      });
+      expect(liveErr).not.toBeNull();
+      expect(liveErr.name).toBe('HaltedError');
+      expect(liveErr.message).toMatch(/Context is only supported for Text extractions, not bare URLs/);
+    }
+    const sampleErr = await captureCreateError(App.creates.extract_claims.operation.perform, {
+      authData: { access_token: 'lenz_good' },
+      inputData: { text: 'https://example.com/article', context: 'Q4 Earnings' },
+      meta: { isLoadingSample: true },
+    });
+    expect(sampleErr).not.toBeNull();
+    expect(sampleErr.name).toBe('AppError');
+    expect(sampleErr.message).toMatch(/Context is only supported for Text extractions, not bare URLs/);
+    expect(client.extract).not.toHaveBeenCalled();
+
+    // Prose containing a URL + context is allowed.
+    await appTester(App.creates.extract_claims.operation.perform, {
+      authData: { access_token: 'lenz_good' },
+      inputData: {
+        text: 'See https://example.com/article for Q4 numbers.',
+        context: 'Acme Corp Q4 2025 Earnings',
+      },
+      meta: { zap: { id: 57 } },
+    });
+    expect(client.extract).toHaveBeenCalledTimes(1);
+    expect(client.extract.mock.calls[0][0].context).toBe('Acme Corp Q4 2025 Earnings');
+    expect(client.extract.mock.calls[0][0].idempotencyKey).toMatch(/^[0-9a-f]{64}$/);
+  });
+
+  it('accepts 1,500 Unicode code points (including astral emoji) and halts above 1,500', async () => {
+    const client = mockClient({
+      extract: jest.fn().mockResolvedValue({
+        status: 'ready',
+        statements: [{ statement: 'It launched last year.', positions: null }],
+      }),
+    });
+    LenzClient.mockImplementation(() => client);
+
+    const exact = '😀'.repeat(1500);
+    expect(exact.length).toBe(3000);
+    await appTester(App.creates.extract_claims.operation.perform, {
+      authData: { access_token: 'lenz_good' },
+      inputData: { text: 'It launched last year.', context: ` ${exact} ` },
+    });
+    expect(client.extract).toHaveBeenCalledTimes(1);
+    expect(client.extract.mock.calls[0][0].context).toBe(exact);
+
+    client.extract.mockClear();
+    for (const over of ['a'.repeat(1501), '😀'.repeat(1501)]) {
+      const err = await captureCreateError(App.creates.extract_claims.operation.perform, {
+        authData: { access_token: 'lenz_good' },
+        inputData: { text: 'It launched last year.', context: over },
+      });
+      expect(err).not.toBeNull();
+      expect(err.name).toBe('HaltedError');
+      expect(err.message).toMatch(/Context can be at most 1500 characters, got 1501/);
+    }
+    expect(client.extract).not.toHaveBeenCalled();
+
+    const sampleErr = await captureCreateError(App.creates.extract_claims.operation.perform, {
+      authData: { access_token: 'lenz_good' },
+      inputData: { text: 'It launched last year.', context: 'a'.repeat(1501) },
+      meta: { isLoadingSample: true },
+    });
+    expect(sampleErr).not.toBeNull();
+    expect(sampleErr.name).toBe('AppError');
+    expect(sampleErr.message).toMatch(/Context can be at most 1500 characters, got 1501/);
+  });
+
+  it('rejects file mode + non-empty context BEFORE downloading or uploading, and allows blank context', async () => {
+    const dns = require('node:dns');
+    const mockFetch = jest.fn();
+    const client = mockClient({
+      extractFile: jest.fn().mockResolvedValue({
+        status: 'ready',
+        statements: [{ statement: 'Claim from file.', positions: null }],
+      }),
+      extract: jest.fn(),
+    });
+    LenzClient.mockImplementation(() => client);
+
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = mockFetch;
+    try {
+      const err = await captureCreateError(App.creates.extract_claims.operation.perform, {
+        authData: { access_token: 'lenz_good' },
+        inputData: { file: 'https://example.com/report.pdf', context: 'Q4 briefing' },
+      });
+      expect(err).not.toBeNull();
+      expect(err.name).toBe('HaltedError');
+      expect(err.message).toMatch(/Context is only supported for Text extractions, not File uploads/);
+      expect(mockFetch).not.toHaveBeenCalled();
+      expect(client.extractFile).not.toHaveBeenCalled();
+
+      const sampleErr = await captureCreateError(App.creates.extract_claims.operation.perform, {
+        authData: { access_token: 'lenz_good' },
+        inputData: { file: 'https://example.com/report.pdf', context: 'Q4 briefing' },
+        meta: { isLoadingSample: true },
+      });
+      expect(sampleErr).not.toBeNull();
+      expect(sampleErr.name).toBe('AppError');
+      expect(sampleErr.message).toMatch(/Context is only supported for Text extractions, not File uploads/);
+      expect(mockFetch).not.toHaveBeenCalled();
+
+      const dnsSpy = jest
+        .spyOn(dns.promises, 'lookup')
+        .mockResolvedValue([{ address: '93.184.216.34', family: 4 }]);
+      mockFetch.mockResolvedValueOnce(
+        new Response(Buffer.from('%PDF-1.4 content'), {
+          status: 200,
+          headers: { 'Content-Type': 'application/pdf', 'Content-Disposition': 'attachment; filename="report.pdf"' },
+        }),
+      );
+      try {
+        const res = await appTester(App.creates.extract_claims.operation.perform, {
+          authData: { access_token: 'lenz_good' },
+          inputData: { file: 'https://example.com/report.pdf', context: '   ' },
+        });
+        expect(res).toMatchObject({ status: 'ready', statement: 'Claim from file.' });
+        expect(dnsSpy).toHaveBeenCalledWith('example.com', { all: true });
+        expect(client.extractFile).toHaveBeenCalledTimes(1);
+      } finally {
+        dnsSpy.mockRestore();
+      }
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+});
