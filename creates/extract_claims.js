@@ -42,6 +42,20 @@ const SAMPLE = {
     'The Eiffel Tower was completed in 1889.',
   ],
   candidate_claims: [],
+  // Filled only when Locate is on (null otherwise); shown filled here so its
+  // fields can be mapped in the editor.
+  locations: [
+    {
+      statement: 'The Eiffel Tower is 330 metres tall.',
+      claim: 'The Eiffel Tower is 330 metres tall.',
+      positions: [{ start: 13, end: 48, text: 'the Eiffel Tower is 330 metres tall' }],
+    },
+    {
+      statement: 'The Eiffel Tower was completed in 1889.',
+      claim: 'The Eiffel Tower was completed in 1889.',
+      positions: [{ start: 50, end: 74, text: 'It was completed in 1889' }],
+    },
+  ],
   // True when `status` is `not_a_claim`: nothing in the text can be checked.
   not_a_claim: false,
   presumed_intent: 'Sharing factual details about a landmark.',
@@ -187,6 +201,9 @@ const perform = async (z, bundle) => {
   }
 
   const pageRange = parsePdfPageRange(z, inputData, { hasFile, isSample });
+  // Zapier sends a boolean field as `true` or, from a mapped value, `'true'`.
+  // Sent only when on: off is the server's default.
+  const locate = inputData.locate === true || inputData.locate === 'true';
 
   if (isSample) {
     // Copied, not returned by reference — see the same note in
@@ -209,6 +226,9 @@ const perform = async (z, bundle) => {
       if (pageRange.startPage !== undefined || pageRange.endPage !== undefined) {
         keyParts.push(pageRange.startPage ?? '', pageRange.endPage ?? '');
       }
+      // Appended only when on, so a Zap that never sets Locate keeps the
+      // replay key it had before the field existed.
+      if (locate) keyParts.push('locate');
       const idempotencyKey = replayKey(
         z,
         bundle,
@@ -224,6 +244,7 @@ const perform = async (z, bundle) => {
           focus: focus || undefined,
           ...(pageRange.startPage !== undefined ? { startPage: pageRange.startPage } : {}),
           ...(pageRange.endPage !== undefined ? { endPage: pageRange.endPage } : {}),
+          ...(locate ? { locate: true } : {}),
         },
         {
           idempotencyKey,
@@ -241,6 +262,7 @@ const perform = async (z, bundle) => {
       text: rawText,
       language: inputData.language || undefined,
       focus: focus || undefined,
+      ...(locate ? { locate: true } : {}),
       // Pinned per call. Since lenz-io 2.13.0 `extract` waits
       // `max(client timeoutMs, 90s)` unless the call says otherwise — right
       // for a script, where the slowest page reads take 30-60s and a client
@@ -311,6 +333,14 @@ module.exports = {
         helpText:
           'Optional hint that narrows the result to the statements it describes, e.g. "pricing and headcount". At most 300 characters, at no extra check cost. It only SELECTS from the statements Lenz already found — it cannot add a statement, reword one, or change what counts as a statement. When nothing matches, Status comes back as "no_match" with an empty list; the unfocused statements are never substituted.',
       },
+      {
+        key: 'locate',
+        label: 'Locate',
+        type: 'boolean',
+        required: false,
+        helpText:
+          'When true, keeps only the statements Lenz can trace back to the input and says where each is made (Locations: the passage, and Start / End character offsets for text; on a file only the passage is given). A statement found nowhere in the input, or found with a different figure, is left out. Adds a few seconds. Off by default.',
+      },
     ],
     perform,
     sample: SAMPLE,
@@ -322,6 +352,19 @@ module.exports = {
         label: 'Statements',
         list: true,
         children: [{ key: 'statement', label: 'Statement' }],
+      },
+      // Filled only when Locate is on and the statements were placed; null
+      // otherwise (shapeExtraction). Declared so it can be mapped: each entry
+      // is one statement and every place the input makes it.
+      {
+        key: 'locations',
+        label: 'Locations',
+        list: true,
+        children: [
+          { key: 'statement', label: 'Statement' },
+          { key: 'claim', label: 'Claim' },
+          { key: 'positions', label: 'Positions' },
+        ],
       },
       { key: 'claim', label: 'Primary Claim' },
       { key: 'not_a_claim', label: 'Nothing Checkable', type: 'boolean' },
