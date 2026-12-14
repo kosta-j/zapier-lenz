@@ -2219,3 +2219,141 @@ describe('mapSuppliedSources', () => {
     expect(mapSuppliedSources(rows)).toEqual([{ text: 'Doc 3' }]);
   });
 });
+
+describe('creates.review_draft context', () => {
+  it('forwards trimmed context, omits blank context, and keeps conditional reviewKey parity', async () => {
+    const client = mockClient({
+      review: jest.fn().mockResolvedValue({ review_id: 'rev_ctx_1', status: 'queued' }),
+    });
+    LenzClient.mockImplementation(() => client);
+
+    const run = (inputData) =>
+      appTester(App.creates.review_draft.operation.perform, {
+        authData: { access_token: 'lenz_good' },
+        inputData,
+        meta: { zap: { id: 42 } },
+      });
+
+    await run({ text: 'It grew 12% in Q4.' });
+    await run({ text: 'It grew 12% in Q4.', context: '   \n\t  ' });
+    await run({ text: 'It grew 12% in Q4.', context: '  Acme Corp Q4 2025 Report  ' });
+    await run({ text: 'It grew 12% in Q4.', context: 'Beta Corp Q4 2025 Report' });
+
+    const calls = client.review.mock.calls.map(([arg]) => arg);
+    expect(calls[0]).not.toHaveProperty('context');
+    expect(calls[1]).not.toHaveProperty('context');
+    expect(calls[2].context).toBe('Acme Corp Q4 2025 Report');
+    expect(calls[3].context).toBe('Beta Corp Q4 2025 Report');
+
+    // Omitted and blank context produce the exact same idempotency key (legacy parity).
+    expect(calls[1].idempotencyKey).toBe(calls[0].idempotencyKey);
+    // Present context and different context values produce distinct keys.
+    expect(calls[2].idempotencyKey).not.toBe(calls[0].idempotencyKey);
+    expect(calls[3].idempotencyKey).not.toBe(calls[2].idempotencyKey);
+  });
+
+  it('accepts 1,500 Unicode code points (including astral emoji) and halts above 1,500', async () => {
+    const client = mockClient({
+      review: jest.fn().mockResolvedValue({ review_id: 'rev_ctx_emoji', status: 'queued' }),
+    });
+    LenzClient.mockImplementation(() => client);
+
+    const exact = '😀'.repeat(1500);
+    expect(exact.length).toBe(3000);
+    await appTester(App.creates.review_draft.operation.perform, {
+      authData: { access_token: 'lenz_good' },
+      inputData: { text: 'It launched last year.', context: ` ${exact} ` },
+    });
+    expect(client.review).toHaveBeenCalledTimes(1);
+    expect(client.review.mock.calls[0][0].context).toBe(exact);
+
+    client.review.mockClear();
+    for (const over of ['a'.repeat(1501), '😀'.repeat(1501)]) {
+      const err = await captureCreateError(App.creates.review_draft.operation.perform, {
+        authData: { access_token: 'lenz_good' },
+        inputData: { text: 'It launched last year.', context: over },
+      });
+      expect(err).not.toBeNull();
+      expect(err.name).toBe('HaltedError');
+      expect(err.message).toMatch(/Context can be at most 1500 characters, got 1501/);
+    }
+    expect(client.review).not.toHaveBeenCalled();
+
+    // During editor Test (isLoadingSample), raises AppError instead of HaltedError.
+    const sampleErr = await captureCreateError(App.creates.review_draft.operation.perform, {
+      authData: { access_token: 'lenz_good' },
+      inputData: { text: 'It launched last year.', context: 'a'.repeat(1501) },
+      meta: { isLoadingSample: true },
+    });
+    expect(sampleErr).not.toBeNull();
+    expect(sampleErr.name).toBe('AppError');
+    expect(sampleErr.message).toMatch(/Context can be at most 1500 characters, got 1501/);
+  });
+
+  it('rejects file mode + non-empty context BEFORE downloading or uploading the file', async () => {
+    const mockFetch = jest.fn();
+    const client = mockClient({
+      reviewFile: jest.fn(),
+      review: jest.fn(),
+    });
+    LenzClient.mockImplementation(() => client);
+
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = mockFetch;
+    try {
+      const err = await captureCreateError(App.creates.review_draft.operation.perform, {
+        authData: { access_token: 'lenz_good' },
+        inputData: { file: 'https://example.com/report.pdf', context: 'Q4 briefing' },
+      });
+      expect(err).not.toBeNull();
+      expect(err.name).toBe('HaltedError');
+      expect(err.message).toMatch(/Context is only supported for Text reviews, not File uploads/);
+      expect(mockFetch).not.toHaveBeenCalled();
+      expect(client.reviewFile).not.toHaveBeenCalled();
+
+      const sampleErr = await captureCreateError(App.creates.review_draft.operation.perform, {
+        authData: { access_token: 'lenz_good' },
+        inputData: { file: 'https://example.com/report.pdf', context: 'Q4 briefing' },
+        meta: { isLoadingSample: true },
+      });
+      expect(sampleErr).not.toBeNull();
+      expect(sampleErr.name).toBe('AppError');
+      expect(sampleErr.message).toMatch(/Context is only supported for Text reviews, not File uploads/);
+      expect(mockFetch).not.toHaveBeenCalled();
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it('allows file mode when context is blank whitespace', async () => {
+    const dns = require('node:dns');
+    const dnsSpy = jest
+      .spyOn(dns.promises, 'lookup')
+      .mockResolvedValue([{ address: '93.184.216.34', family: 4 }]);
+    const mockFetch = jest.fn().mockResolvedValue(
+      new Response(Buffer.from('%PDF-1.4 content'), {
+        status: 200,
+        headers: { 'Content-Type': 'application/pdf', 'Content-Disposition': 'attachment; filename="report.pdf"' },
+      }),
+    );
+    const client = mockClient({
+      reviewFile: jest.fn().mockResolvedValue({ review_id: 'rev_file_blank_ctx', status: 'queued' }),
+    });
+    LenzClient.mockImplementation(() => client);
+
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = mockFetch;
+    try {
+      const result = await appTester(App.creates.review_draft.operation.perform, {
+        authData: { access_token: 'lenz_good' },
+        inputData: { file: 'https://example.com/report.pdf', context: '   ' },
+      });
+      expect(result).toMatchObject({ review_id: 'rev_file_blank_ctx', status: 'queued' });
+      expect(dnsSpy).toHaveBeenCalledWith('example.com', { all: true });
+      expect(client.reviewFile).toHaveBeenCalledTimes(1);
+    } finally {
+      dnsSpy.mockRestore();
+      globalThis.fetch = originalFetch;
+    }
+  });
+});

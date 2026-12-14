@@ -232,3 +232,70 @@ describe('the file calls', () => {
     expect(receipt).toEqual({ review_id: 'rev_existing', status: 'verifying' });
   });
 });
+
+describe('Review a Draft context reaches the Lenz API on the wire', () => {
+  it('sends trimmed context in the JSON body with Zapier headers and conditional Idempotency-Key', async () => {
+    const captured = [];
+    globalThis.fetch = async (url, init = {}) => {
+      const headers = new Headers(init.headers || {});
+      captured.push({
+        path: new URL(String(url)).pathname,
+        body: typeof init.body === 'string' ? JSON.parse(init.body) : null,
+        userAgent: headers.get('user-agent'),
+        apiVersion: headers.get('x-lenz-api-version'),
+        idempotencyKey: headers.get('idempotency-key'),
+      });
+      return new Response(JSON.stringify({ review_id: 'rev_wire_ctx', status: 'queued' }), {
+        status: 202,
+        headers: { 'content-type': 'application/json', 'x-lenz-api-version': '2026-10-11' },
+      });
+    };
+
+    const run = (inputData) =>
+      appTester(App.creates.review_draft.operation.perform, {
+        authData: AUTH,
+        inputData,
+        meta: { zap: { id: 99 } },
+      });
+
+    await run({ text: 'Revenue grew 12% in Q4.' });
+    await run({ text: 'Revenue grew 12% in Q4.', context: '   ' });
+    await run({ text: 'Revenue grew 12% in Q4.', context: '  Acme Corp Q4 2025 Earnings  ' });
+    await run({ text: 'Revenue grew 12% in Q4.', context: 'Beta Corp Q4 2025 Earnings' });
+
+    expect(captured).toHaveLength(4);
+    for (const req of captured) {
+      expect(req.path).toBe('/api/v1/review');
+      expect(req.userAgent).toMatch(/^lenz-zapier\//);
+      expect(req.apiVersion).toBe('2026-10-11');
+      expect(req.idempotencyKey).toMatch(/^[0-9a-f]{64}$/);
+    }
+
+    expect(captured[0].body).not.toHaveProperty('context');
+    expect(captured[1].body).not.toHaveProperty('context');
+    expect(captured[2].body.context).toBe('Acme Corp Q4 2025 Earnings');
+    expect(captured[3].body.context).toBe('Beta Corp Q4 2025 Earnings');
+
+    expect(captured[1].idempotencyKey).toBe(captured[0].idempotencyKey);
+    expect(captured[2].idempotencyKey).not.toBe(captured[0].idempotencyKey);
+    expect(captured[3].idempotencyKey).not.toBe(captured[2].idempotencyKey);
+  });
+
+  it('rejects file mode + context before any network download or upload', async () => {
+    let calls = 0;
+    globalThis.fetch = async () => {
+      calls += 1;
+      throw new Error('fetch should not be called');
+    };
+
+    const err = await appTester(App.creates.review_draft.operation.perform, {
+      authData: AUTH,
+      inputData: { file: 'https://example.com/report.pdf', context: 'Q4 Earnings' },
+    }).catch((e) => e);
+
+    expect(err).toBeInstanceOf(Error);
+    expect(err.name).toBe('HaltedError');
+    expect(err.message).toMatch(/Context is only supported for Text reviews, not File uploads/);
+    expect(calls).toBe(0);
+  });
+});

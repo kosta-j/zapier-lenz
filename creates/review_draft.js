@@ -47,6 +47,7 @@ const {
 // the full review.
 
 const ACTION_LABEL = 'Review a Draft';
+const MAX_CONTEXT_CHARS = 1500;
 
 const LEGACY_ISSUE_VERDICT = {
   Accurate: 'True',
@@ -326,6 +327,7 @@ const reviewInput = (bundle) => {
   const input = bundle.inputData || {};
   const supplied = mapSuppliedSources(input.supplied_sources);
   const maxChecks = checksLimit(input.max_checks ?? input.maxChecks);
+  const trimmedContext = typeof input.context === 'string' ? input.context.trim() : '';
   const suggestEdits =
     input.suggest_edits === true ||
     input.suggest_edits === 'true' ||
@@ -337,6 +339,7 @@ const reviewInput = (bundle) => {
   // disable fact checks too).
   const res = {
     text: input.text,
+    ...(trimmedContext ? { context: trimmedContext } : {}),
     language: input.language || undefined,
     maxChecks: maxChecks !== undefined ? maxChecks : DEFAULT_MAX_CHECKS,
     ...(suggestEdits ? { suggestEdits: true } : {}),
@@ -373,6 +376,9 @@ const reviewKey = (z, bundle, input, callbackUrl) => {
   if (input.startPage !== undefined || input.endPage !== undefined) {
     parts.push(input.startPage ?? '', input.endPage ?? '');
   }
+  if (input.context) {
+    parts.push(`ctx:${input.context}`);
+  }
   return replayKey(z, bundle, parts, HOUR_MS);
 };
 
@@ -402,6 +408,23 @@ const perform = async (z, bundle) => {
   }
 
   const pageRange = parsePdfPageRange(z, inputData, { hasFile, isSample });
+
+  const trimmedContext = typeof inputData.context === 'string' ? inputData.context.trim() : '';
+  if (trimmedContext) {
+    const failInput = (msg) => {
+      if (isSample) {
+        throw new z.errors.Error(msg, 'InvalidInput', 400);
+      }
+      throw new z.errors.HaltedError(msg);
+    };
+    if (hasFile) {
+      failInput('Context is only supported for Text reviews, not File uploads.');
+    }
+    const contextLen = Array.from(trimmedContext).length;
+    if (contextLen > MAX_CONTEXT_CHARS) {
+      failInput(`Context can be at most ${MAX_CONTEXT_CHARS} characters, got ${contextLen}.`);
+    }
+  }
 
   // Editor testing never runs a real two-to-four-minute review and never
   // spends credits: only the free webhook-secret check, then the sample.
@@ -573,6 +596,14 @@ module.exports = {
         ],
         helpText:
           'Who can open this review and any full reports it creates on lenz.io. Leave blank for Private. Unlisted makes their Workbench links readable by anyone with the link, never listed publicly.',
+      },
+      {
+        key: 'context',
+        label: 'Context',
+        type: 'text',
+        required: false,
+        helpText:
+          'Optional brief surrounding text or title (up to 1,500 characters; Text reviews only, not File uploads) used only to disambiguate subjects and pronouns in the draft — not extracted, checked, or treated as evidence. To provide reference documents as evidence, use Supplied Sources below.',
       },
       suppliedSourcesField(),
     ],

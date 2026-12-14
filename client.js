@@ -143,6 +143,7 @@ const lenzClient = (bundle) => {
     client.review = async (input = {}, options = {}) => {
       const {
         text,
+        context,
         language,
         visibility,
         webhookUrl,
@@ -153,6 +154,7 @@ const lenzClient = (bundle) => {
         idempotencyKey,
       } = input;
       const body = { text, visibility: visibility || 'private' };
+      if (typeof context === 'string' && context.trim()) body.context = context.trim();
       if (language) body.language = language;
       if (webhookUrl) body.webhook_url = webhookUrl;
       if (maxChecks !== undefined && maxChecks !== null) body.max_checks = maxChecks;
