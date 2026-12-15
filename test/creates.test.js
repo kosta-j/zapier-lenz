@@ -63,6 +63,7 @@ describe('creates.verify_claim', () => {
         items: [{ statement: 'The Eiffel Tower is 330 metres tall.' }],
         suggestRewrite: true,
         webhookUrl: 'https://auth-json-server.zapier-staging.com/echo',
+        idempotencyKey: expect.stringMatching(/^[0-9a-f]{64}$/),
       }),
     );
   });
@@ -207,8 +208,8 @@ describe('creates.verify_claim', () => {
     expect(err.message.startsWith('Statement invalid.')).toBe(true);
   });
 
-  it('perform halts on a blank or >2000-char claim without silently truncating or calling the API', async () => {
-    const client = mockClient({ check: jest.fn() });
+  it('perform halts on a blank or >2000-char claim (and fails visibly on sample) without calling the API', async () => {
+    const client = mockClient({ check: jest.fn(), usage: jest.fn() });
     LenzClient.mockImplementation(() => client);
 
     const blankErr = await captureCreateError(App.creates.verify_claim.operation.perform, {
@@ -223,7 +224,16 @@ describe('creates.verify_claim', () => {
     });
     expect(longErr.name).toBe('HaltedError');
     expect(longErr.message).toMatch(/2001 characters.*limit is 2000/);
+
+    const sampleErr = await captureCreateError(App.creates.verify_claim.operation.perform, {
+      authData: { access_token: 'lenz_good' },
+      inputData: { claim: 'a'.repeat(2001) },
+      meta: { isLoadingSample: true },
+    });
+    expect(sampleErr.name).toBe('AppError');
+    expect(sampleErr.message).toMatch(/2001 characters.*limit is 2000/);
     expect(client.check).not.toHaveBeenCalled();
+    expect(client.usage).not.toHaveBeenCalled();
   });
 
   it('performResume leaves verification_id null when finding has no verification_id or fact.url (never conflates check_id)', async () => {
@@ -1800,9 +1810,24 @@ describe('suggested_rewrite', () => {
       request: jest.fn().mockResolvedValue({
         items: [
           { check_id: 'a', verifier: 'fact', status: 'completed', result: 'clean' },
-          { check_id: 'b', verifier: 'fact', status: 'completed', result: 'issues_found', suggested_rewrite: 'y' },
+          { check_id: 'b', verifier: 'fact', status: 'completed', result: 'issues_found' },
         ],
       }),
+      getCheck: jest.fn(async (id) => ({
+        check_id: id,
+        verifier: 'fact',
+        status: 'completed',
+        findings: [
+          {
+            index: 0,
+            verifier: 'fact',
+            statement: 'x',
+            status: 'completed',
+            verdict: id === 'a' ? 'Accurate' : 'Inaccurate',
+            suggestion: id === 'a' ? null : { rewrite: 'y' },
+          },
+        ],
+      })),
     });
     LenzClient.mockImplementation(() => client);
     const rows = await appTester(App.triggers.new_verification.operation.perform, {

@@ -387,7 +387,15 @@ describe('No Public Record on canonical CheckOut', () => {
 describe('triggers.new_verification', () => {
   const trigger = App.triggers.new_verification.operation;
   const run = (item) => {
-    mockClient({ request: jest.fn().mockResolvedValue({ items: [item], total: 1, page: 1, page_size: 100 }) });
+    mockClient({
+      request: jest.fn().mockResolvedValue({ items: [item], total: 1, page: 1, page_size: 100 }),
+      getCheck: jest.fn().mockResolvedValue({
+        check_id: item.check_id,
+        verifier: 'fact',
+        status: 'completed',
+        findings: [{ index: 0, verifier: 'fact', statement: 'A', status: 'completed', verdict: 'Accurate', confidence: 'high' }],
+      }),
+    });
     return appTester(trigger.perform, { authData: AUTH }).then((r) => r[0]);
   };
   const base = { check_id: 'ab12cd34', verifier: 'fact', status: 'completed', result: 'clean' };

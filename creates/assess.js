@@ -270,7 +270,7 @@ module.exports = {
         type: 'text',
         required: true,
         helpText:
-          'The claim to check. If it contains several claims, each is assessed separately. Up to 10,000 characters; longer input is cut off without warning, so send a long document to Extract Claims first. Clicking Test checks this claim and uses 1 check per claim assessed, like a turned-on Zap.',
+          'The claim to check. Up to 2,000 characters; for longer documents, use Extract Claims or Review a Draft instead. Clicking Test checks this claim and uses 1 check, like a turned-on Zap.',
       },
       languageField(LANGUAGE_HELP_TEXT_AUTO),
     ],

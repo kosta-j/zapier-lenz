@@ -1,7 +1,7 @@
 'use strict';
 
 const { mapLenzError } = require('../lib/errors');
-const { lenzClient } = require('../client');
+const { lenzClient, CALL_TIMEOUT_MS } = require('../client');
 const { languageField } = require('../lib/languages');
 const { replayKey, HOUR_MS } = require('../lib/replay-key');
 const {
@@ -402,16 +402,21 @@ const perform = async (z, bundle) => {
 };
 
 const fetchCitationJob = async (client, citecheckId, inputData) => {
+  const deadline = Date.now() + CALL_TIMEOUT_MS;
   const input = isObject(inputData) ? inputData : {};
   const hasPairs = mapCitationPairs(input.pairs).length > 0;
   const hasText = typeof input.text === 'string' && input.text.trim() !== '';
-  if (hasPairs) return client.getCheck(citecheckId);
-  if (hasText) return client.getReview(citecheckId);
+  if (hasPairs) return client.getCheck(citecheckId, { timeoutMs: CALL_TIMEOUT_MS });
+  if (hasText) return client.getReview(citecheckId, { timeoutMs: CALL_TIMEOUT_MS });
+  // Compatibility fallback when bundle.inputData is absent: split the single
+  // step deadline across probe + fallback so the pair never exceeds 28s.
+  const probeBudget = Math.floor(CALL_TIMEOUT_MS / 2);
   try {
-    return await client.getCheck(citecheckId);
+    return await client.getCheck(citecheckId, { timeoutMs: probeBudget });
   } catch (err) {
     if (err && err.statusCode === 404) {
-      return client.getReview(citecheckId);
+      const remaining = Math.max(1000, deadline - Date.now());
+      return client.getReview(citecheckId, { timeoutMs: remaining });
     }
     throw err;
   }

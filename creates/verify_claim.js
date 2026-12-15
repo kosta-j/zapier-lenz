@@ -2,6 +2,7 @@
 
 const { mapLenzError } = require('../lib/errors');
 const { NO_FAILURE } = require('../lib/jobs');
+const { replayKey, HOUR_MS } = require('../lib/replay-key');
 const {
   isObject,
   readFailure,
@@ -95,28 +96,50 @@ const NO_INPUT_NEEDED = {
   duplicate_url: '',
 };
 
+const verifyKey = (z, bundle, payload, callbackUrl) =>
+  replayKey(
+    z,
+    bundle,
+    [
+      'verify-check',
+      callbackUrl,
+      payload.items[0].statement,
+      payload.language || '',
+      payload.visibility || '',
+      payload.supplied_sources ? JSON.stringify(payload.supplied_sources) : '',
+    ],
+    HOUR_MS,
+  );
+
 // Calls canonical POST /check (verifier: "fact", wait: false, webhook_url).
 // Preserves the legacy `verify_claim` Zapier key and `task_id` / verdict output
 // fields so existing Zaps keep working without changes.
 const perform = async (z, bundle) => {
+  const isSample = Boolean(bundle.meta && bundle.meta.isLoadingSample);
   const client = lenzClient(bundle);
+  const inputData = bundle.inputData || {};
+  const rawClaim = typeof inputData.claim === 'string' ? inputData.claim.trim() : '';
 
-  if (bundle.meta && bundle.meta.isLoadingSample) {
+  if (rawClaim) {
+    const claimLen = Array.from(rawClaim).length;
+    if (claimLen > MAX_STATEMENT_CHARS) {
+      const msg =
+        `Claim is ${claimLen} characters and the limit is ${MAX_STATEMENT_CHARS}. ` +
+        'Shorten it or send a long document to Extract Claims or Review a Draft instead.';
+      if (isSample) {
+        throw new z.errors.Error(msg, 'InvalidInput', 422);
+      }
+      throw new z.errors.HaltedError(msg);
+    }
+  }
+
+  if (isSample) {
     await requireWebhookSecretWhileTesting(z, client, 'Verify a Claim');
     return structuredClone(SAMPLE);
   }
 
-  const inputData = bundle.inputData || {};
-  const rawClaim = typeof inputData.claim === 'string' ? inputData.claim.trim() : '';
   if (!rawClaim) {
     throw new z.errors.HaltedError('Claim text is required.');
-  }
-  const claimLen = Array.from(rawClaim).length;
-  if (claimLen > MAX_STATEMENT_CHARS) {
-    throw new z.errors.HaltedError(
-      `Claim is ${claimLen} characters and the limit is ${MAX_STATEMENT_CHARS}. ` +
-        'Shorten it or send a long document to Extract Claims or Review a Draft instead.',
-    );
   }
 
   const callbackUrl = z.generateCallbackUrl();
@@ -137,6 +160,7 @@ const perform = async (z, bundle) => {
   if (supplied.length > 0) {
     payload.supplied_sources = supplied;
   }
+  payload.idempotencyKey = verifyKey(z, bundle, payload, callbackUrl);
 
   return client
     .check(payload)
@@ -317,7 +341,7 @@ module.exports = {
         type: 'text',
         required: true,
         helpText:
-          'The claim to investigate in depth. Up to 10,000 characters; longer input is cut off without warning. Clicking Test does not check this claim: it shows an example verdict, marked SAMPLE, so you can map the output fields; a turned-on Zap verifies this claim and returns the real result.',
+          'The claim to investigate in depth. Up to 2,000 characters. Clicking Test does not check this claim: it shows an example verdict, marked SAMPLE, so you can map the output fields; a turned-on Zap verifies this claim and returns the real result.',
       },
       {
         key: 'sourceUrl',

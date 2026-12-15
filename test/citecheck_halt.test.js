@@ -111,13 +111,13 @@ describe('a short balance', () => {
     const check = shortBalanceCheck();
     const client = mockClient({ getCheck: jest.fn().mockResolvedValue(check) });
     const err = await capture(resume, { authData: AUTH, outputData: { citecheck_id: CHECK_ID } });
-    expect(client.getCheck).toHaveBeenCalledWith(CHECK_ID);
+    expect(client.getCheck).toHaveBeenCalledWith(CHECK_ID, { timeoutMs: 14000 });
     expect(err.name).toBe('HaltedError');
     expect(err.message).toContain('This check needs 3 checks');
     expect(err.message).toContain('https://lenz.io/plans');
   });
 
-  it('falls back to getReview when getCheck returns 404 (draft-mode citation review)', async () => {
+  it('falls back to getReview within the remaining shared timeout budget when getCheck returns 404', async () => {
     const notFound = Object.assign(new Error('Not found'), { statusCode: 404 });
     const review = { ...shortBalanceCheck(), review_id: CHECK_ID };
     delete review.check_id;
@@ -126,8 +126,9 @@ describe('a short balance', () => {
       getReview: jest.fn().mockResolvedValue(review),
     });
     const err = await capture(resume, { authData: AUTH, outputData: { citecheck_id: CHECK_ID } });
-    expect(client.getCheck).toHaveBeenCalledWith(CHECK_ID);
-    expect(client.getReview).toHaveBeenCalledWith(CHECK_ID);
+    expect(client.getCheck).toHaveBeenCalledWith(CHECK_ID, { timeoutMs: 14000 });
+    expect(client.getReview).toHaveBeenCalledWith(CHECK_ID, { timeoutMs: expect.any(Number) });
+    expect(client.getReview.mock.calls[0][1].timeoutMs).toBeLessThanOrEqual(28000);
     expect(err.name).toBe('HaltedError');
   });
 

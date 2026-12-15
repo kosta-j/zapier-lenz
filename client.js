@@ -306,6 +306,15 @@ const lenzClient = (bundle) => {
       });
   }
 
+  if (!own('getReview')) {
+    client.getReview = async (reviewId, options = {}) =>
+      client.request({
+        method: 'GET',
+        path: `/reviews/${encodeURIComponent(reviewId)}`,
+        timeoutMs: options.timeoutMs ?? CALL_TIMEOUT_MS,
+      });
+  }
+
   return client;
 };
 

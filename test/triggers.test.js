@@ -135,17 +135,17 @@ describe('triggers.new_verification', () => {
     );
   });
 
-  it('keeps verdict empty (never substitutes aggregate result) when detail hydration fails', async () => {
+  it('emits one trigger event per completed finding on multi-statement checks with stable dedupe IDs', async () => {
     const client = mockClient(
       {
         items: [
           {
-            check_id: 'ab12cd34',
+            check_id: 'multi123',
             verifier: 'fact',
             status: 'completed',
-            result: 'clean',
+            result: 'issues_found',
             created_at: '2026-07-14T12:00:00Z',
-            completed_at: '2026-07-15T00:05:00Z',
+            completed_at: '2026-07-14T12:01:00Z',
             language: 'en',
           },
         ],
@@ -153,30 +153,81 @@ describe('triggers.new_verification', () => {
         page: 1,
         page_size: 100,
       },
-      async () => {
-        throw new Error('temporary failure');
+      async () => ({
+        check_id: 'multi123',
+        verifier: 'fact',
+        status: 'completed',
+        findings: [
+          { index: 0, verifier: 'fact', statement: 'First claim.', status: 'completed', verdict: 'Accurate', confidence: 'high' },
+          { index: 1, verifier: 'fact', statement: 'Second claim.', status: 'completed', verdict: 'Inaccurate', confidence: 'high' },
+        ],
+      }),
+    );
+    LenzClient.mockImplementation(() => client);
+
+    const rows = await appTester(App.triggers.new_verification.operation.perform, {
+      authData: { access_token: 'lenz_good' },
+    });
+
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).toMatchObject({ id: 'multi123', claim: 'First claim.', verdict: 'True' });
+    expect(rows[1]).toMatchObject({ id: 'multi123:1', claim: 'Second claim.', verdict: 'False' });
+  });
+
+  it('omits unhydrated checks (failed detail read or >15 cap) so Zapier never marks empty stubs as seen', async () => {
+    const items = Array.from({ length: 18 }, (_, i) => ({
+      check_id: `chk_${String(i).padStart(2, '0')}`,
+      verifier: 'fact',
+      status: 'completed',
+      result: 'clean',
+      created_at: '2026-07-14T12:00:00Z',
+      completed_at: '2026-07-15T00:05:00Z',
+      language: 'en',
+    }));
+    const client = mockClient(
+      { items, total: 18, page: 1, page_size: 100 },
+      async (id) => {
+        if (id === 'chk_01') throw new Error('transient read error');
+        return {
+          check_id: id,
+          verifier: 'fact',
+          status: 'completed',
+          findings: [{ index: 0, verifier: 'fact', statement: `Claim ${id}`, status: 'completed', verdict: 'Accurate', confidence: 'high' }],
+        };
       },
     );
     LenzClient.mockImplementation(() => client);
 
-    const [row] = await appTester(App.triggers.new_verification.operation.perform, {
+    const rows = await appTester(App.triggers.new_verification.operation.perform, {
       authData: { access_token: 'lenz_good' },
     });
 
-    expect(row).toMatchObject({
-      id: 'ab12cd34',
-      verification_id: 'ab12cd34',
-      claim: '',
-      verdict: '',
-      result: 'clean',
-      key_finding: '',
-      executive_summary: '',
-      suggested_rewrite: '',
-      url: '',
-      lenz_score: null,
-      modified_at: '2026-07-15T00:05:00Z',
-    });
-    expect(row).not.toHaveProperty('completed_at');
+    // 15 attempted - 1 failed (chk_01) = 14 hydrated; chk_01 and chk_15..17 omitted for next poll
+    expect(client.getCheck).toHaveBeenCalledTimes(15);
+    expect(rows).toHaveLength(14);
+    expect(rows.map((r) => r.id)).not.toContain('chk_01');
+    expect(rows.map((r) => r.id)).not.toContain('chk_15');
+    expect(rows[0].modified_at).toBe('2026-07-15T00:05:00Z');
+    expect(rows[0]).not.toHaveProperty('completed_at');
+  });
+
+  it('throws mapped error when every detail hydration fails so Zapier retries the poll', async () => {
+    const client = mockClient(
+      {
+        items: [{ check_id: 'ab12cd34', verifier: 'fact', status: 'completed', result: 'clean', created_at: '2026-07-14T12:00:00Z' }],
+        total: 1,
+        page: 1,
+        page_size: 100,
+      },
+      async () => {
+        throw new Error('detail outage');
+      },
+    );
+    LenzClient.mockImplementation(() => client);
+
+    await expect(
+      appTester(App.triggers.new_verification.operation.perform, { authData: { access_token: 'lenz_good' } }),
+    ).rejects.toThrow(/detail outage/);
   });
 
   it('returns an empty array when there are no checks yet', async () => {

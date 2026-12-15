@@ -18,26 +18,28 @@ const asOutputItem = (item) => {
   return out;
 };
 
-// GET /checks caps page_size at 100. Zapier polls page 1 every 1-15 minutes,
-// so requesting 100 minimizes the risk of losing older completions between
-// polls.
+// GET /checks caps page_size at 100.
 const PAGE_SIZE = 100;
 
 // GET /checks returns check-level summaries without per-statement findings.
 // Hydrate the newest completed fact checks via GET /checks/{check_id} within
 // Zapier's step budget so existing Zaps filtering on `claim` and legacy
 // `verdict` (`True`..`False` / `No Public Record`) continue working.
+// Unhydrated items (beyond HYDRATE_LIMIT or whose detail read failed) are
+// omitted rather than emitted with empty verdicts so Zapier does not mark
+// their dedupe IDs as seen and can pick them up on the next poll.
 const HYDRATE_LIMIT = 15;
 const HYDRATE_CONCURRENCY = 5;
 const MIN_HYDRATE_BUDGET_MS = 2000;
 
 const hydrateDetails = async (client, items, deadline) => {
   const details = new Map();
-  if (typeof client.getCheck !== 'function') return details;
+  let failedCount = 0;
+  let lastError = null;
   const targets = items
     .filter((item) => isObject(item) && typeof item.check_id === 'string' && item.check_id && !item.claim && !item.verdict)
     .slice(0, HYDRATE_LIMIT);
-  if (targets.length === 0) return details;
+  if (targets.length === 0) return { details, attempted: 0, failedCount: 0, lastError: null };
 
   let cursor = 0;
   const worker = async () => {
@@ -49,28 +51,61 @@ const hydrateDetails = async (client, items, deadline) => {
       try {
         const detail = await client.getCheck(item.check_id, { timeoutMs: Math.min(remainingMs, 5000) });
         if (isObject(detail)) details.set(item.check_id, detail);
-      } catch (_err) {
-        // Best-effort hydration: keep the summary item if one detail read fails.
+      } catch (err) {
+        failedCount += 1;
+        lastError = err;
       }
     }
   };
   await Promise.all(Array.from({ length: Math.min(HYDRATE_CONCURRENCY, targets.length) }, worker));
-  return details;
+  return { details, attempted: targets.length, failedCount, lastError };
 };
 
-const firstFactFinding = (detail) => {
-  if (!isObject(detail) || !Array.isArray(detail.findings)) return null;
-  return (
-    detail.findings.find((f) => isObject(f) && f.verifier === 'fact' && f.status === 'completed') ||
-    detail.findings.find((f) => isObject(f) && f.status === 'completed') ||
-    null
+const completedFactFindings = (detail) => {
+  if (!isObject(detail) || !Array.isArray(detail.findings)) return [];
+  const factFindings = detail.findings.filter(
+    (f) => isObject(f) && f.verifier === 'fact' && f.status === 'completed',
   );
+  if (factFindings.length > 0) return factFindings;
+  return detail.findings.filter((f) => isObject(f) && f.status === 'completed');
+};
+
+const buildTriggerRow = (row, finding, eventId) => {
+  const checkId = row.check_id || '';
+  const fact = finding && isObject(finding.fact) ? finding.fact : {};
+  const suggestion = finding && isObject(finding.suggestion) ? finding.suggestion : {};
+  const url = row.url || fact.url || '';
+  const verificationId = row.verification_id || fact.verification_id || extractVerificationId(url) || checkId;
+  const rationale = (finding && finding.rationale) || '';
+
+  const out = {
+    id: eventId,
+    verification_id: verificationId,
+    ...row,
+    claim: row.claim || (finding && finding.statement) || '',
+    verdict: toLegacyVerdict(row.verdict || (finding && finding.verdict) || ''),
+    confidence: row.confidence || (finding && finding.confidence) || '',
+    lenz_score: row.lenz_score ?? null,
+    key_finding: row.key_finding || rationale,
+    executive_summary: row.executive_summary || rationale,
+    suggested_rewrite: row.suggested_rewrite || suggestion.rewrite || '',
+    url,
+    created_at: row.created_at || '',
+    language: row.language || '',
+  };
+  if (!('modified_at' in out)) {
+    out.modified_at = null;
+  }
+  delete out.domain;
+  delete out.entities;
+  return out;
 };
 
 // Polling trigger over canonical GET /checks (verifier: "fact", status: "completed").
-// Preserves the `new_verification` key, aliases `check_id` to `id` /
-// `verification_id` (preferring an actual verification ID when available), and
-// hydrates `claim` + legacy `verdict` from the check's primary fact finding.
+// Preserves the `new_verification` key, hydrates each completed fact check's
+// findings via GET /checks/{check_id}, emits one event per completed finding
+// (with stable dedupe IDs), and omits unhydrated checks so Zapier never marks
+// empty stubs as seen.
 const perform = async (z, bundle) => {
   const startedAt = Date.now();
   const deadline = startedAt + CALL_TIMEOUT_MS;
@@ -84,41 +119,43 @@ const perform = async (z, bundle) => {
     .catch((err) => mapLenzError(z, err));
 
   const items = Array.isArray(result && result.items) ? result.items : [];
-  const details = await hydrateDetails(client, items, deadline);
+  const canHydrate = typeof client.getCheck === 'function';
+  const { details, attempted, failedCount, lastError } = canHydrate
+    ? await hydrateDetails(client, items, deadline)
+    : { details: new Map(), attempted: 0, failedCount: 0, lastError: null };
 
-  return items.map(asOutputItem).map((item) => {
+  // If every hydration attempt failed and nothing pre-populated was returned,
+  // surface the error so Zapier retries the poll instead of returning [].
+  if (attempted > 0 && details.size === 0 && failedCount === attempted && lastError) {
+    return mapLenzError(z, lastError);
+  }
+
+  const rows = [];
+  for (const rawItem of items) {
+    const item = asOutputItem(rawItem);
     const row = isObject(item) ? item : {};
     const checkId = row.check_id || '';
-    const detail = details.get(checkId);
-    const finding = firstFactFinding(detail);
-    const fact = finding && isObject(finding.fact) ? finding.fact : {};
-    const suggestion = finding && isObject(finding.suggestion) ? finding.suggestion : {};
-    const url = row.url || fact.url || '';
-    const verificationId = row.verification_id || fact.verification_id || extractVerificationId(url) || checkId;
-    const rationale = (finding && finding.rationale) || '';
 
-    const out = {
-      id: checkId,
-      verification_id: verificationId,
-      ...row,
-      claim: row.claim || (finding && finding.statement) || '',
-      verdict: toLegacyVerdict(row.verdict || (finding && finding.verdict) || ''),
-      confidence: row.confidence || (finding && finding.confidence) || '',
-      lenz_score: row.lenz_score ?? null,
-      key_finding: row.key_finding || rationale,
-      executive_summary: row.executive_summary || rationale,
-      suggested_rewrite: row.suggested_rewrite || suggestion.rewrite || '',
-      url,
-      created_at: row.created_at || '',
-      language: row.language || '',
-    };
-    if (!('modified_at' in out)) {
-      out.modified_at = null;
+    // Pre-populated item (already carries claim/verdict) or minimal mock without getCheck.
+    if (row.claim || row.verdict || !canHydrate) {
+      rows.push(buildTriggerRow(row, null, checkId));
+      continue;
     }
-    delete out.domain;
-    delete out.entities;
-    return out;
-  });
+
+    const detail = details.get(checkId);
+    // Omit unhydrated checks so Zapier does not mark their dedupe IDs as seen.
+    if (!detail) continue;
+
+    const findings = completedFactFindings(detail);
+    if (findings.length === 0) continue;
+
+    findings.forEach((finding, idx) => {
+      const findingIndex = typeof finding.index === 'number' ? finding.index : idx;
+      const eventId = idx === 0 ? checkId : `${checkId}:${findingIndex}`;
+      rows.push(buildTriggerRow(row, finding, eventId));
+    });
+  }
+  return rows;
 };
 
 module.exports = {

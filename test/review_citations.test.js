@@ -914,7 +914,7 @@ describe('Check Citations edges', () => {
     const client = mockClient({ getCheck: jest.fn().mockResolvedValue(CITECHECK) });
     await appTester(cite.performResume, resumeCite(callback(citeEvent({ check: { check_id: CITECHECK_ID } }))));
 
-    expect(client.getCheck).toHaveBeenCalledWith(CITECHECK_ID);
+    expect(client.getCheck).toHaveBeenCalledWith(CITECHECK_ID, { timeoutMs: 14000 });
   });
 
   it('maps an error reading the check', async () => {
