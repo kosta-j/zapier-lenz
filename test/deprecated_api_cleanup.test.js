@@ -30,7 +30,7 @@ const DEPRECATED_REVIEW_KEYS = [
 
 const DEPRECATED_FINDING_KEYS = ['is_issue'];
 const DEPRECATED_STATS_KEYS = ['checked', 'issues'];
-const DEPRECATED_EXTRACT_KEYS = ['claims'];
+const DEPRECATED_EXTRACT_KEYS = ['claims', 'presumed_intent', 'original_input'];
 const DEPRECATED_USAGE_KEYS = ['quota_resets_at', 'cost_options'];
 
 function stripKeys(obj, keys) {
@@ -125,6 +125,52 @@ describe('Phase 4: stripped-deprecated behavioral tests (canonical operations)',
 
       expect(sentBodies[0].body.verifiers).toEqual(['fact', 'citation', 'logic']);
       expect(sentBodies[1].body).not.toHaveProperty('verifiers');
+    });
+
+    it('POST /check sends canonical suggest_edits (never suggest_rewrite) across all input aliases', async () => {
+      const sentBodies = [];
+      globalThis.fetch = jest.fn(async (url, init = {}) => {
+        sentBodies.push({ url: String(url), body: JSON.parse(init.body) });
+        return jsonResponse(202, { check_id: 'chk_canon', verifier: 'fact', status: 'queued' });
+      });
+
+      // check_statements with saved-Zap suggestRewrite: 'true'
+      await appTester(App.creates.check_statements.operation.perform, {
+        authData: AUTH,
+        inputData: { text: 'Statement one.', suggestRewrite: 'true' },
+      });
+      // check_statements with canonical suggest_edits: 'true'
+      await appTester(App.creates.check_statements.operation.perform, {
+        authData: AUTH,
+        inputData: { text: 'Statement two.', suggest_edits: 'true' },
+      });
+      // verify_claim always requests edits via canonical suggest_edits
+      await appTester(App.creates.verify_claim.operation.perform, {
+        authData: AUTH,
+        inputData: { claim: 'Statement three.' },
+      });
+      // client.check direct aliases: suggest_rewrite, suggestEdits: false overriding suggestRewrite: true
+      const client = lenzClient({ authData: AUTH });
+      await client.check({ verifier: 'fact', items: [{ statement: 'Four.' }], suggest_rewrite: true });
+      await client.check({ verifier: 'fact', items: [{ statement: 'Five.' }], suggest_edits: true });
+      await client.check({
+        verifier: 'fact',
+        items: [{ statement: 'Six.' }],
+        suggestEdits: false,
+        suggestRewrite: true,
+      });
+
+      for (const entry of sentBodies) {
+        expect(entry.url).toBe('https://lenz.io/api/v1/check');
+        expect(entry.body).not.toHaveProperty('suggest_rewrite');
+        expect(entry.body).not.toHaveProperty('allow_without_supplied');
+      }
+      expect(sentBodies[0].body.suggest_edits).toBe(true);
+      expect(sentBodies[1].body.suggest_edits).toBe(true);
+      expect(sentBodies[2].body.suggest_edits).toBe(true);
+      expect(sentBodies[3].body.suggest_edits).toBe(true);
+      expect(sentBodies[4].body.suggest_edits).toBe(true);
+      expect(sentBodies[5].body).not.toHaveProperty('suggest_edits');
     });
 
     it('POST /review/file sends max_checks, suggest_edits, and optional verifiers form fields and never escalate or max_citations', async () => {
@@ -408,6 +454,9 @@ describe('Phase 4: stripped-deprecated behavioral tests (canonical operations)',
         statement: 'First statement.',
         claim: 'First statement.',
         identified_claims: ['First statement.', 'Second statement.'],
+        presumed_intent: '',
+        original_input: '',
+        language: 'en',
         not_a_claim: false,
       });
       expect(out.statements).toHaveLength(2);
@@ -483,12 +532,15 @@ describe('Canonical API finalization: repo-wide zero-deprecated endpoint & scope
     expect(scopes).not.toContain('assess');
   });
 
-  it('POST /review and POST /review/file code paths never send escalate or max_citations', () => {
-    for (const rel of ['creates/review_draft.js', 'client.js', 'lib/upload.js']) {
-      const src = fs.readFileSync(path.join(ROOT, rel), 'utf8');
+  it('POST /review, POST /review/file, and POST /check code paths never send deprecated wire parameters', () => {
+    for (const rel of ALL_PRODUCTION_FILES) {
+      const src = stripComments(fs.readFileSync(path.join(ROOT, rel), 'utf8'));
       expect(src).not.toMatch(/body\.escalate\s*=/);
       expect(src).not.toMatch(/form\.append\(\s*['"]escalate['"]/);
       expect(src).not.toMatch(/escalate\.max_citations/);
+      expect(src).not.toMatch(/body\.suggest_rewrite\s*=/);
+      expect(src).not.toMatch(/body\.allow_without_supplied\s*=/);
+      expect(src).not.toMatch(/[?&]view=/);
     }
   });
 

@@ -238,6 +238,8 @@ const lenzClient = (bundle) => {
         reviewId,
         review_id,
         context,
+        suggestEdits,
+        suggest_edits,
         suggestRewrite,
         suggest_rewrite,
         language,
@@ -256,7 +258,13 @@ const lenzClient = (bundle) => {
       if (typeof rid === 'string' && rid.trim()) body.review_id = rid.trim();
       if (typeof wait === 'boolean') body.wait = wait;
       if (typeof context === 'string' && context.trim()) body.context = context.trim();
-      if (suggestRewrite || suggest_rewrite) body.suggest_rewrite = true;
+      const wantsSuggestEdits =
+        suggestEdits !== undefined && suggestEdits !== null
+          ? Boolean(suggestEdits)
+          : suggest_edits !== undefined && suggest_edits !== null
+            ? Boolean(suggest_edits)
+            : Boolean(suggestRewrite || suggest_rewrite);
+      if (wantsSuggestEdits) body.suggest_edits = true;
       if (language) body.language = language;
       if (visibility) body.visibility = visibility;
       const sources = suppliedSources || supplied_sources;

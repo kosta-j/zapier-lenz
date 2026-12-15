@@ -70,6 +70,8 @@ const shapeExtraction = (result) => {
     claim: texts[0] ?? '',
     identified_claims: texts.length > 1 ? texts : [],
     candidate_claims: [],
+    // Optional compatibility keys (omitted from outputFields); default to ''
+    // when absent from canonical 2026-10-11 responses.
     presumed_intent: typeof result.presumed_intent === 'string' ? result.presumed_intent : '',
     original_input: typeof result.original_input === 'string' ? result.original_input : '',
     ...(result.language !== undefined ? { language: result.language } : {}),
