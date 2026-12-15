@@ -186,6 +186,7 @@ const lenzClient = (bundle) => {
         visibility,
         webhookUrl,
         maxChecks,
+        verifiers,
         suggestEdits,
         supplied_sources,
         suppliedSources,
@@ -198,6 +199,7 @@ const lenzClient = (bundle) => {
       if (language) body.language = language;
       if (webhookUrl) body.webhook_url = webhookUrl;
       if (maxChecks !== undefined && maxChecks !== null) body.max_checks = maxChecks;
+      if (Array.isArray(verifiers) && verifiers.length > 0) body.verifiers = verifiers;
       if (suggestEdits) body.suggest_edits = true;
       const sources = suppliedSources || supplied_sources;
       if (Array.isArray(sources) && sources.length) body.supplied_sources = sources;
@@ -247,6 +249,7 @@ const lenzClient = (bundle) => {
         webhookUrl,
         webhook_url,
         idempotencyKey,
+        timeoutMs,
       } = input;
       const body = { verifier, items };
       const rid = reviewId || review_id;
@@ -265,12 +268,14 @@ const lenzClient = (bundle) => {
       const headers = { 'Content-Type': 'application/json' };
       const idemKey = idempotencyKey || options.idempotencyKey;
       if (idemKey) headers['Idempotency-Key'] = idemKey;
+      const effectiveTimeoutMs = options.timeoutMs ?? timeoutMs ?? CALL_TIMEOUT_MS;
       try {
         return await client.request({
           method: 'POST',
           path: '/check',
           body: JSON.stringify(body),
           headers,
+          timeoutMs: effectiveTimeoutMs,
         });
       } catch (err) {
         if (

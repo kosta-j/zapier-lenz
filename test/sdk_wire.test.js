@@ -27,11 +27,9 @@ beforeEach(() => {
   globalThis.fetch = async (url, init = {}) => {
     const route = new URL(String(url)).pathname.replace('/api/v1/', '');
     if (typeof init.body === 'string') sent[route] = JSON.parse(init.body);
-    const receipt = route.startsWith('verify')
-      ? { task_id: 'task1234', status: 'queued' }
-      : route.startsWith('citecheck')
-        ? { citecheck_id: 'cc123456', status: 'queued' }
-        : { review_id: 'rev12345', status: 'queued' };
+    const receipt = route.startsWith('check')
+      ? { check_id: 'chk12345', verifier: 'fact', status: 'queued' }
+      : { review_id: 'rev12345', status: 'queued' };
     return new Response(JSON.stringify(receipt), {
       status: 202,
       headers: { 'content-type': 'application/json', 'x-lenz-api-version': '2026-10-11' },
@@ -45,8 +43,13 @@ afterEach(() => {
 
 describe('Supplied Sources reach the Lenz API', () => {
   it.each([
-    ['verify_claim', 'verify', { claim: 'Revenue grew 12% in 2024.' }],
-    ['check_citations', 'citecheck', { text: 'Revenue grew 12% [1].\n\n[1] https://example.com/report' }],
+    ['verify_claim', 'check', { claim: 'Revenue grew 12% in 2024.' }],
+    ['check_citations', 'review', { text: 'Revenue grew 12% [1].\n\n[1] https://example.com/report' }],
+    [
+      'check_citations',
+      'check',
+      { pairs: [{ statement: 'Revenue grew 12%.', url: 'https://example.com/report' }] },
+    ],
     ['review_draft', 'review', { text: 'Revenue grew 12% in 2024.' }],
   ])('%s sends supplied_sources in the %s body', async (key, route, inputData) => {
     await appTester(App.creates[key].operation.perform, {
@@ -68,8 +71,8 @@ describe('Supplied Sources reach the Lenz API', () => {
       authData: AUTH,
       inputData: { claim: 'Revenue grew 12% in 2024.' },
     });
-    expect(sent.verify).toBeDefined();
-    expect(sent.verify).not.toHaveProperty('supplied_sources');
+    expect(sent.check).toBeDefined();
+    expect(sent.check).not.toHaveProperty('supplied_sources');
   });
 });
 
@@ -116,24 +119,30 @@ describe('a job cancelled elsewhere ends the step', () => {
   const resume = (key, outputData) =>
     appTester(App.creates[key].operation.performResume, { authData: AUTH, outputData, cleanedRequest: {} });
 
-  it('Verify a Claim: a live cancelled status reads exactly like the stored cancellation', async () => {
-    const stored = recorded('verify__status_cancelled_durable');
+  it('Verify a Claim: a live cancelled status reads exactly like a failed cancelled check', async () => {
+    const stored = {
+      check_id: 'chk_cancel',
+      verifier: 'fact',
+      status: 'failed',
+      result: null,
+      findings: [],
+      failure: CANCELLED,
+    };
     serve(stored);
-    const fromStored = await resume('verify_claim', { task_id: stored.task_id });
+    const fromStored = await resume('verify_claim', { task_id: stored.check_id });
     serve({ ...stored, status: 'cancelled' });
-    const fromLive = await resume('verify_claim', { task_id: stored.task_id });
+    const fromLive = await resume('verify_claim', { task_id: stored.check_id });
 
     expect(fromLive).toEqual(fromStored);
     expect(fromLive).toMatchObject({ status: 'failed', failure_class: 'cancelled', retryable: false });
   });
 
   it.each([
-    ['review_draft', 'review__get_failed_no_claim_untraced', 'review_id'],
-    ['check_citations', 'citecheck__get_failed_no_citations', 'citecheck_id'],
-  ])('%s: a cancelled job reads as failed with Failure Class cancelled', async (key, fixture, idKey) => {
-    const body = { ...recorded(fixture), status: 'cancelled', failure: CANCELLED };
+    ['review_draft', 'review_id', { review_id: 'rev_cancel', status: 'cancelled', findings: [], warnings: [], failure: CANCELLED }],
+    ['check_citations', 'citecheck_id', { check_id: 'chk_cite_cancel', verifier: 'citation', status: 'cancelled', findings: [], warnings: [], failure: CANCELLED }],
+  ])('%s: a cancelled job reads as failed with Failure Class cancelled', async (key, idKey, body) => {
     serve(body);
-    const out = await resume(key, { [idKey]: body[idKey] });
+    const out = await resume(key, { [idKey]: body.review_id || body.check_id });
 
     expect(out).toMatchObject({
       status: 'failed',

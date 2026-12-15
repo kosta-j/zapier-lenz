@@ -107,7 +107,27 @@ describe('Phase 4: stripped-deprecated behavioral tests (canonical operations)',
       expect(sentBodies[1].body).not.toHaveProperty('max_citations');
     });
 
-    it('POST /review/file sends max_checks and suggest_edits form fields and never escalate or max_citations', async () => {
+    it('POST /review sends optional verifiers array when chosen and omits when blank', async () => {
+      const sentBodies = [];
+      globalThis.fetch = jest.fn(async (url, init = {}) => {
+        sentBodies.push({ url: String(url), body: JSON.parse(init.body) });
+        return jsonResponse(202, { review_id: 'rev_verifiers', status: 'queued' });
+      });
+
+      await appTester(App.creates.review_draft.operation.perform, {
+        authData: AUTH,
+        inputData: { text: 'Draft text.', verifiers: ['logic', 'fact', 'citation'] },
+      });
+      await appTester(App.creates.review_draft.operation.perform, {
+        authData: AUTH,
+        inputData: { text: 'Draft text.' },
+      });
+
+      expect(sentBodies[0].body.verifiers).toEqual(['fact', 'citation', 'logic']);
+      expect(sentBodies[1].body).not.toHaveProperty('verifiers');
+    });
+
+    it('POST /review/file sends max_checks, suggest_edits, and optional verifiers form fields and never escalate or max_citations', async () => {
       let sentForm;
       globalThis.fetch = jest.fn(async (_url, init = {}) => {
         sentForm = init.body;
@@ -121,6 +141,7 @@ describe('Phase 4: stripped-deprecated behavioral tests (canonical operations)',
           filename: 'report.pdf',
           contentType: 'application/pdf',
           maxChecks: 30,
+          verifiers: ['fact', 'visual'],
           suggestEdits: true,
           maxVerifications: 2,
           maxCitations: 0,
@@ -129,6 +150,7 @@ describe('Phase 4: stripped-deprecated behavioral tests (canonical operations)',
       );
 
       expect(sentForm.get('max_checks')).toBe('30');
+      expect(sentForm.get('verifiers')).toBe('["fact","visual"]');
       expect(sentForm.get('suggest_edits')).toBe('true');
       expect(sentForm.get('escalate')).toBeNull();
       expect(sentForm.get('max_citations')).toBeNull();
@@ -415,27 +437,16 @@ describe('Phase 4: stripped-deprecated behavioral tests (canonical operations)',
   });
 });
 
-describe('Phase 4: repo-local endpoint ratchet (targeting Zapier 5.0)', () => {
+describe('Canonical API finalization: repo-wide zero-deprecated endpoint & scope ratchet', () => {
   const ROOT = path.join(__dirname, '..');
 
-  // Explicit, enumerated allowlist of legacy operations scheduled for removal in Zapier 5.0.
-  // Do NOT add new files here.
-  const LEGACY_ENDPOINT_ALLOWLIST = new Set([
-    'creates/assess.js',
-    'creates/verify_claim.js',
-    'creates/check_citations.js',
-    'triggers/new_verification.js',
-  ]);
-
-  const CANONICAL_FILES = [
-    'creates/review_draft.js',
-    'creates/check_statements.js',
-    'creates/extract_claims.js',
+  const ALL_PRODUCTION_FILES = [
+    ...fs.readdirSync(path.join(ROOT, 'creates')).filter((f) => f.endsWith('.js')).map((f) => `creates/${f}`),
+    ...fs.readdirSync(path.join(ROOT, 'triggers')).filter((f) => f.endsWith('.js')).map((f) => `triggers/${f}`),
+    ...fs.readdirSync(path.join(ROOT, 'lib')).filter((f) => f.endsWith('.js')).map((f) => `lib/${f}`),
     'authentication.js',
     'client.js',
-    'lib/shapes.js',
-    'lib/upload.js',
-    'lib/jobs.js',
+    'index.js',
   ];
 
   const DEPRECATED_ENDPOINT_PATTERNS = [
@@ -453,8 +464,9 @@ describe('Phase 4: repo-local endpoint ratchet (targeting Zapier 5.0)', () => {
   const stripComments = (code) =>
     code.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
 
-  it('canonical production files have 0 deprecated endpoint calls', () => {
-    for (const rel of CANONICAL_FILES) {
+  it('ALL production files (including hidden legacy actions and triggers) have 0 deprecated endpoint calls', () => {
+    expect(ALL_PRODUCTION_FILES.length).toBeGreaterThan(10);
+    for (const rel of ALL_PRODUCTION_FILES) {
       const src = stripComments(fs.readFileSync(path.join(ROOT, rel), 'utf8'));
       for (const pattern of DEPRECATED_ENDPOINT_PATTERNS) {
         expect({ file: rel, matched: pattern.test(src), pattern: String(pattern) }).toEqual({
@@ -466,6 +478,11 @@ describe('Phase 4: repo-local endpoint ratchet (targeting Zapier 5.0)', () => {
     }
   });
 
+  it('OAuth SCOPES omits retired assess scope', () => {
+    const scopes = App.authentication.oauth2Config.scope.split(' ');
+    expect(scopes).not.toContain('assess');
+  });
+
   it('POST /review and POST /review/file code paths never send escalate or max_citations', () => {
     for (const rel of ['creates/review_draft.js', 'client.js', 'lib/upload.js']) {
       const src = fs.readFileSync(path.join(ROOT, rel), 'utf8');
@@ -475,18 +492,7 @@ describe('Phase 4: repo-local endpoint ratchet (targeting Zapier 5.0)', () => {
     }
   });
 
-  it('every file under creates/ and triggers/ is either canonical or in the explicit legacy allowlist', () => {
-    const allActionFiles = [
-      ...fs.readdirSync(path.join(ROOT, 'creates')).map((f) => `creates/${f}`),
-      ...fs.readdirSync(path.join(ROOT, 'triggers')).map((f) => `triggers/${f}`),
-    ];
-    const knownCanonical = new Set(['creates/review_draft.js', 'creates/check_statements.js', 'creates/extract_claims.js']);
-    for (const rel of allActionFiles) {
-      expect(knownCanonical.has(rel) || LEGACY_ENDPOINT_ALLOWLIST.has(rel)).toBe(true);
-    }
-  });
-
-  it('all legacy allowlisted operations are hidden and carry a deprecation note in their UI description', () => {
+  it('all legacy compatibility operations remain hidden and carry a deprecation note in their UI description', () => {
     const legacyOps = [
       App.creates.assess,
       App.creates.verify_claim,
