@@ -97,9 +97,17 @@ const SAMPLE = {
   ...NO_FAILURE,
 };
 
-const findingLabel = (f, citation) =>
-  citation.reason ||
-  (typeof f.verdict === 'string' && f.verdict ? f.verdict.toLowerCase().replace(/\s+/g, '_') : '');
+const CITATION_SKIP_CODES = new Set(['insufficient_credits', 'switched_off', 'url_input']);
+
+const findingLabel = (f, citation) => {
+  if (f.status === 'completed' && (f.triage === 'not_checked' || f.verdict === 'Not checked')) {
+    return 'unchecked';
+  }
+  return (
+    citation.reason ||
+    (typeof f.verdict === 'string' && f.verdict ? f.verdict.toLowerCase().replace(/\s+/g, '_') : '')
+  );
+};
 
 const shapeFindingCitation = (f) => {
   const citation = isObject(f.citation) ? f.citation : {};
@@ -146,7 +154,16 @@ const shapeCitecheck = (citecheckId, job) => {
   const apiStatus = c.status || 'queued';
   const status = outputStatus(apiStatus);
   const result = typeof c.result === 'string' ? c.result : '';
-  const outcome = result === 'needs_review' ? 'issues_found' : result;
+  const citationSkipWarning = warnings.find(
+    (w) => (!w.verifier || w.verifier === 'citation') && CITATION_SKIP_CODES.has(w.code),
+  );
+  const citationsChecked = rawFindings.filter((f) => f.status === 'completed' && f.triage !== 'not_checked').length;
+  const skippedWithoutChecks = Boolean(citationSkipWarning) && citationsChecked === 0;
+  const outcome = skippedWithoutChecks
+    ? 'unchecked'
+    : result === 'needs_review'
+      ? 'issues_found'
+      : result;
   const resolvedId = c.check_id || c.review_id || citecheckId;
   const limitReached =
     warnings.some((w) => w.code === 'limit_exceeded' && (!w.verifier || w.verifier === 'citation')) ||
@@ -156,8 +173,8 @@ const shapeCitecheck = (citecheckId, job) => {
     citecheck_id: resolvedId,
     status,
     outcome,
-    clean: result === 'clean',
-    citations_checked: rawFindings.filter((f) => f.status === 'completed' && f.triage !== 'not_checked').length,
+    clean: !skippedWithoutChecks && result === 'clean',
+    citations_checked: citationsChecked,
     citations_unchecked: rawFindings.filter((f) => f.status === 'failed' || f.triage === 'not_checked').length,
     citation_issue_count: issues.length,
     citation_issues: issues,
@@ -168,7 +185,9 @@ const shapeCitecheck = (citecheckId, job) => {
     completed_at: c.completed_at || '',
     ...(status === 'failed' ? jobFailure(apiStatus, c.failure) : NO_FAILURE),
     message: isTerminal(status)
-      ? ''
+      ? skippedWithoutChecks
+        ? citationSkipWarning.message || `Citations were not checked (${citationSkipWarning.code}).`
+        : ''
       : `This citation check was still running when Zapier resumed the step. It will finish in Lenz; its Citation Check ID is ${resolvedId}.`,
   };
 };
@@ -177,15 +196,33 @@ const PLANS_URL = 'https://lenz.io/plans';
 const SHORT_BALANCE = 'insufficient_credits';
 
 const haltIfShortBalance = (z, citecheckId, job) => {
-  if (!job || job.status !== 'failed') return;
-  const failure = readFailure(job.failure);
-  if (failure.code !== SHORT_BALANCE) return;
-  const said = failure.hint || failure.detail || 'The Lenz balance ran out after this citation check was accepted.';
+  if (!isObject(job)) return;
   const id = job.check_id || job.review_id || citecheckId;
-  throw new z.errors.HaltedError(
-    `${said} Add checks or upgrade at ${PLANS_URL}. This step will not retry on its own: the Zap checks again on its next trigger. ` +
-      `(Citation Check ${id})`,
-  );
+  if (job.status === 'failed') {
+    const failure = readFailure(job.failure);
+    if (failure.code !== SHORT_BALANCE) return;
+    const said = failure.hint || failure.detail || 'The Lenz balance ran out after this citation check was accepted.';
+    throw new z.errors.HaltedError(
+      `${said} Add checks or upgrade at ${PLANS_URL}. This step will not retry on its own: the Zap checks again on its next trigger. ` +
+        `(Citation Check ${id})`,
+    );
+  }
+  if (job.status === 'completed') {
+    const warnings = shapeWarnings(job.warnings);
+    const shortWarn = warnings.find(
+      (w) => (!w.verifier || w.verifier === 'citation') && w.code === SHORT_BALANCE,
+    );
+    const hasChecked = (Array.isArray(job.findings) ? job.findings : []).some(
+      (f) => isObject(f) && f.verifier === 'citation' && f.status === 'completed' && f.triage !== 'not_checked',
+    );
+    if (shortWarn && !hasChecked) {
+      const said = shortWarn.message || 'The Lenz balance ran out after this citation check was accepted.';
+      throw new z.errors.HaltedError(
+        `${said} Add checks or upgrade at ${PLANS_URL}. This step will not retry on its own: the Zap checks again on its next trigger. ` +
+          `(Citation Check ${id})`,
+      );
+    }
+  }
 };
 
 const fromSignedCitecheck = (bundle) => {

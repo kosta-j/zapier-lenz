@@ -713,6 +713,8 @@ describe('creates.check_citations', () => {
     expect(out.citations).toHaveLength(4);
     expect(out.citations[0]).toMatchObject({ finding: 'supported', is_issue: false, page_title: 'Eiffel Tower - Wikipedia' });
     expect(out.citations[1]).toMatchObject({ finding: 'contradicted', is_issue: true, cited_url: '', rationale: '', snippet: '' });
+    // Completed unreadable citation keeps the legacy 'unchecked' finding label.
+    expect(out.citations[2]).toMatchObject({ finding: 'unchecked', is_issue: false });
   });
 
   it('reads a draft-mode citation review from a signed review.completed callback without calling the API', async () => {

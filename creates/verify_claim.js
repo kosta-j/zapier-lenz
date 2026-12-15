@@ -111,6 +111,13 @@ const perform = async (z, bundle) => {
   if (!rawClaim) {
     throw new z.errors.HaltedError('Claim text is required.');
   }
+  const claimLen = Array.from(rawClaim).length;
+  if (claimLen > MAX_STATEMENT_CHARS) {
+    throw new z.errors.HaltedError(
+      `Claim is ${claimLen} characters and the limit is ${MAX_STATEMENT_CHARS}. ` +
+        'Shorten it or send a long document to Extract Claims or Review a Draft instead.',
+    );
+  }
 
   const callbackUrl = z.generateCallbackUrl();
 
@@ -120,7 +127,7 @@ const perform = async (z, bundle) => {
   const payload = {
     verifier: 'fact',
     wait: false,
-    items: [{ statement: rawClaim.slice(0, MAX_STATEMENT_CHARS) }],
+    items: [{ statement: rawClaim }],
     suggestRewrite: true,
     language: inputData.language || undefined,
     visibility: inputData.visibility || undefined,
@@ -181,7 +188,7 @@ const shapeCompletedFinding = (taskId, check, finding) => {
   const verdict = toLegacyVerdict(finding.verdict) || null;
   const rationale = finding.rationale || '';
   const url = fact.url || '';
-  const verificationId = fact.verification_id || extractVerificationId(url) || check.check_id || null;
+  const verificationId = fact.verification_id || extractVerificationId(url) || null;
   const warnings = (Array.isArray(check.warnings) ? check.warnings : [])
     .map((w) => (typeof w === 'string' ? w : isObject(w) ? w.message || w.code || '' : ''))
     .filter(Boolean)

@@ -189,7 +189,7 @@ describe('a short balance', () => {
     expect(err.message).toContain('The account did not have enough checks for this work.');
   });
 
-  it('does not touch a completed check', async () => {
+  it('does not touch a completed check without skip warnings', async () => {
     const check = {
       check_id: CHECK_ID,
       verifier: 'citation',
@@ -205,4 +205,49 @@ describe('a short balance', () => {
     expect(out.status).toBe('completed');
     expect(out.clean).toBe(true);
   });
+
+  it('halts when a completed draft-mode citation review skipped citations for insufficient_credits', async () => {
+    const review = {
+      review_id: CHECK_ID,
+      status: 'completed',
+      result: 'unchecked',
+      findings: [],
+      warnings: [{ code: 'insufficient_credits', verifier: 'citation', message: 'Not enough checks to verify citations.' }],
+      credits: { charged: 0 },
+      failure: null,
+    };
+    mockClient({ getReview: jest.fn().mockResolvedValue(review) });
+    const err = await capture(resume, {
+      authData: AUTH,
+      inputData: { text: 'Draft with [1].' },
+      outputData: { citecheck_id: CHECK_ID },
+    });
+    expect(err.name).toBe('HaltedError');
+    expect(err.message).toContain('Not enough checks to verify citations.');
+    expect(err.message).toContain('https://lenz.io/plans');
+  });
+
+  it.each(['url_input', 'switched_off'])(
+    'never reports clean=true when draft-mode citations were skipped (%s)',
+    async (code) => {
+      const review = {
+        review_id: CHECK_ID,
+        status: 'completed',
+        result: 'clean',
+        findings: [],
+        warnings: [{ code, verifier: 'citation', message: `Citations skipped (${code}).` }],
+        credits: { charged: 0 },
+        failure: null,
+      };
+      mockClient({ getReview: jest.fn().mockResolvedValue(review) });
+      const out = await appTester(resume, {
+        authData: AUTH,
+        inputData: { text: 'https://example.org' },
+        outputData: { citecheck_id: CHECK_ID },
+      });
+      expect(out.clean).toBe(false);
+      expect(out.outcome).toBe('unchecked');
+      expect(out.message).toContain(`Citations skipped (${code}).`);
+    },
+  );
 });

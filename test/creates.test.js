@@ -207,16 +207,56 @@ describe('creates.verify_claim', () => {
     expect(err.message.startsWith('Statement invalid.')).toBe(true);
   });
 
-  it('perform halts on a blank claim without calling the API', async () => {
+  it('perform halts on a blank or >2000-char claim without silently truncating or calling the API', async () => {
     const client = mockClient({ check: jest.fn() });
     LenzClient.mockImplementation(() => client);
 
-    const err = await captureCreateError(App.creates.verify_claim.operation.perform, {
+    const blankErr = await captureCreateError(App.creates.verify_claim.operation.perform, {
       authData: { access_token: 'lenz_good' },
       inputData: { claim: '   ' },
     });
-    expect(err.name).toBe('HaltedError');
+    expect(blankErr.name).toBe('HaltedError');
+
+    const longErr = await captureCreateError(App.creates.verify_claim.operation.perform, {
+      authData: { access_token: 'lenz_good' },
+      inputData: { claim: 'a'.repeat(2001) },
+    });
+    expect(longErr.name).toBe('HaltedError');
+    expect(longErr.message).toMatch(/2001 characters.*limit is 2000/);
     expect(client.check).not.toHaveBeenCalled();
+  });
+
+  it('performResume leaves verification_id null when finding has no verification_id or fact.url (never conflates check_id)', async () => {
+    const client = mockClient({
+      getCheck: jest.fn().mockResolvedValue({
+        check_id: 'chk_only_1',
+        verifier: 'fact',
+        status: 'completed',
+        result: 'clean',
+        findings: [
+          {
+            index: 0,
+            verifier: 'fact',
+            statement: 'Stage-1 settled claim.',
+            status: 'completed',
+            triage: 'ok',
+            verdict: 'Accurate',
+            confidence: 'high',
+            rationale: 'Settled at Stage 1.',
+            fact: { url: null, sources: [] },
+            failure: null,
+          },
+        ],
+      }),
+    });
+    LenzClient.mockImplementation(() => client);
+
+    const out = await appTester(App.creates.verify_claim.operation.performResume, {
+      authData: { access_token: 'lenz_good' },
+      outputData: { task_id: 'chk_only_1' },
+    });
+    expect(out.task_id).toBe('chk_only_1');
+    expect(out.verification_id).toBeNull();
   });
 
   it('performResume fetches GET /checks/{id} and shapes a completed finding', async () => {
@@ -457,7 +497,27 @@ describe('creates.assess', () => {
     ]);
   });
 
-  it('handles Stage-2 escalation (202): polls getCheck once and replays via ThrottledError if still running', async () => {
+  it('halts on >2000-char claims without silently truncating (AppError in sample, HaltedError live)', async () => {
+    const client = mockClient({ check: jest.fn() });
+    LenzClient.mockImplementation(() => client);
+
+    const liveErr = await captureCreateError(App.creates.assess.operation.perform, {
+      authData: { access_token: 'lenz_good' },
+      inputData: { text: 'b'.repeat(2001) },
+    });
+    expect(liveErr.name).toBe('HaltedError');
+    expect(liveErr.message).toMatch(/2001 characters.*limit is 2000/);
+
+    const sampleErr = await captureCreateError(App.creates.assess.operation.perform, {
+      authData: { access_token: 'lenz_good' },
+      inputData: { text: 'b'.repeat(2001) },
+      meta: { isLoadingSample: true },
+    });
+    expect(sampleErr.name).toBe('AppError');
+    expect(client.check).not.toHaveBeenCalled();
+  });
+
+  it('handles Stage-2 escalation (202): shares remaining timeout budget with getCheck and skips poll when <2s remains', async () => {
     const completedCheck = {
       check_id: 'chk_202',
       verifier: 'fact',
@@ -466,38 +526,76 @@ describe('creates.assess', () => {
       language: 'en',
       findings: [factFinding('A', 'Accurate')],
     };
-    const clientDone = mockClient({
-      check: jest.fn().mockResolvedValue({ check_id: 'chk_202', verifier: 'fact', status: 'running', findings: [] }),
-      getCheck: jest.fn().mockResolvedValue(completedCheck),
-    });
-    LenzClient.mockImplementation(() => clientDone);
+    const T = Date.UTC(2026, 9, 23, 10, 30, 0);
+    const now = jest.spyOn(Date, 'now').mockReturnValue(T);
+    try {
+      const clientDone = mockClient({
+        check: jest.fn(async () => {
+          now.mockReturnValue(T + 10000);
+          return { check_id: 'chk_202', verifier: 'fact', status: 'running', findings: [] };
+        }),
+        getCheck: jest.fn().mockResolvedValue(completedCheck),
+      });
+      LenzClient.mockImplementation(() => clientDone);
 
-    const done = await appTester(App.creates.assess.operation.perform, {
-      authData: { access_token: 'lenz_good' },
-      inputData: { text: 'A' },
-    });
-    expect(clientDone.getCheck).toHaveBeenCalledWith('chk_202');
-    expect(done.status).toBe('ok');
-    expect(done.claims[0]).toMatchObject({ claim: 'A', verdict: 'True', passed: true });
+      const done = await appTester(App.creates.assess.operation.perform, {
+        authData: { access_token: 'lenz_good' },
+        inputData: { text: 'A' },
+      });
+      expect(clientDone.getCheck).toHaveBeenCalledWith('chk_202', { timeoutMs: 18000 });
+      expect(done.status).toBe('ok');
+      expect(done.claims[0]).toMatchObject({ claim: 'A', verdict: 'True', passed: true });
 
-    const clientRunning = mockClient({
-      check: jest.fn().mockResolvedValue({ check_id: 'chk_202', verifier: 'fact', status: 'running', findings: [] }),
-      getCheck: jest.fn().mockResolvedValue({ check_id: 'chk_202', verifier: 'fact', status: 'running', findings: [] }),
-    });
-    LenzClient.mockImplementation(() => clientRunning);
+      // When POST took 27s (<2s left), skip getCheck and replay immediately
+      now.mockReturnValue(T);
+      const clientTight = mockClient({
+        check: jest.fn(async () => {
+          now.mockReturnValue(T + 27000);
+          return { check_id: 'chk_202', verifier: 'fact', status: 'running', findings: [] };
+        }),
+        getCheck: jest.fn(),
+      });
+      LenzClient.mockImplementation(() => clientTight);
 
-    const err = await captureCreateError(App.creates.assess.operation.perform, {
-      authData: { access_token: 'lenz_good' },
-      inputData: { text: 'A' },
-    });
-    expect(err.name).toBe('ThrottledError');
+      const tightErr = await captureCreateError(App.creates.assess.operation.perform, {
+        authData: { access_token: 'lenz_good' },
+        inputData: { text: 'A' },
+      });
+      expect(tightErr.name).toBe('ThrottledError');
+      expect(clientTight.getCheck).not.toHaveBeenCalled();
 
-    const editorSample = await appTester(App.creates.assess.operation.perform, {
-      authData: { access_token: 'lenz_good' },
-      inputData: { text: 'A' },
-      meta: { isLoadingSample: true },
-    });
-    expect(editorSample.claims[0].claim).toMatch(/^SAMPLE, not a result for your claim/);
+      now.mockReturnValue(T);
+      const tightEditor = await appTester(App.creates.assess.operation.perform, {
+        authData: { access_token: 'lenz_good' },
+        inputData: { text: 'A' },
+        meta: { isLoadingSample: true },
+      });
+      expect(tightEditor.claims[0].claim).toMatch(/^SAMPLE, not a result for your claim/);
+      expect(clientTight.getCheck).not.toHaveBeenCalled();
+
+      // When getCheck itself still returns running
+      now.mockReturnValue(T);
+      const clientRunning = mockClient({
+        check: jest.fn().mockResolvedValue({ check_id: 'chk_202', verifier: 'fact', status: 'running', findings: [] }),
+        getCheck: jest.fn().mockResolvedValue({ check_id: 'chk_202', verifier: 'fact', status: 'running', findings: [] }),
+      });
+      LenzClient.mockImplementation(() => clientRunning);
+
+      const err = await captureCreateError(App.creates.assess.operation.perform, {
+        authData: { access_token: 'lenz_good' },
+        inputData: { text: 'A' },
+      });
+      expect(err.name).toBe('ThrottledError');
+
+      const editorSample = await appTester(App.creates.assess.operation.perform, {
+        authData: { access_token: 'lenz_good' },
+        inputData: { text: 'A' },
+        meta: { isLoadingSample: true },
+      });
+      expect(editorSample.claims[0].claim).toMatch(/^SAMPLE, not a result for your claim/);
+    } finally {
+      now.mockRestore();
+    }
   });
 
   it('reports no_claim when CheckOut fails with no_checkable_claim or has no findings', async () => {

@@ -1,8 +1,8 @@
 'use strict';
 
 const { mapLenzError } = require('../lib/errors');
-const { lenzClient } = require('../client');
-const { isObject, modifiedAtFrom } = require('../lib/shapes');
+const { lenzClient, CALL_TIMEOUT_MS } = require('../client');
+const { isObject, modifiedAtFrom, toLegacyVerdict, extractVerificationId } = require('../lib/shapes');
 
 // A list item as this trigger has always emitted it. The API says
 // `completed_at`; this output has always said `modified_at` (set only when the
@@ -23,35 +23,92 @@ const asOutputItem = (item) => {
 // polls.
 const PAGE_SIZE = 100;
 
-// Polling trigger over canonical GET /checks (status: "completed").
-// Preserves the `new_verification` key and aliases `check_id` to `id` and
-// `verification_id` so existing Zaps keep deduping and running without changes.
+// GET /checks returns check-level summaries without per-statement findings.
+// Hydrate the newest completed fact checks via GET /checks/{check_id} within
+// Zapier's step budget so existing Zaps filtering on `claim` and legacy
+// `verdict` (`True`..`False` / `No Public Record`) continue working.
+const HYDRATE_LIMIT = 15;
+const HYDRATE_CONCURRENCY = 5;
+const MIN_HYDRATE_BUDGET_MS = 2000;
+
+const hydrateDetails = async (client, items, deadline) => {
+  const details = new Map();
+  if (typeof client.getCheck !== 'function') return details;
+  const targets = items
+    .filter((item) => isObject(item) && typeof item.check_id === 'string' && item.check_id && !item.claim && !item.verdict)
+    .slice(0, HYDRATE_LIMIT);
+  if (targets.length === 0) return details;
+
+  let cursor = 0;
+  const worker = async () => {
+    while (cursor < targets.length) {
+      const remainingMs = deadline - Date.now();
+      if (remainingMs < MIN_HYDRATE_BUDGET_MS) return;
+      const item = targets[cursor];
+      cursor += 1;
+      try {
+        const detail = await client.getCheck(item.check_id, { timeoutMs: Math.min(remainingMs, 5000) });
+        if (isObject(detail)) details.set(item.check_id, detail);
+      } catch (_err) {
+        // Best-effort hydration: keep the summary item if one detail read fails.
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(HYDRATE_CONCURRENCY, targets.length) }, worker));
+  return details;
+};
+
+const firstFactFinding = (detail) => {
+  if (!isObject(detail) || !Array.isArray(detail.findings)) return null;
+  return (
+    detail.findings.find((f) => isObject(f) && f.verifier === 'fact' && f.status === 'completed') ||
+    detail.findings.find((f) => isObject(f) && f.status === 'completed') ||
+    null
+  );
+};
+
+// Polling trigger over canonical GET /checks (verifier: "fact", status: "completed").
+// Preserves the `new_verification` key, aliases `check_id` to `id` /
+// `verification_id` (preferring an actual verification ID when available), and
+// hydrates `claim` + legacy `verdict` from the check's primary fact finding.
 const perform = async (z, bundle) => {
+  const startedAt = Date.now();
+  const deadline = startedAt + CALL_TIMEOUT_MS;
   const client = lenzClient(bundle);
   const result = await client
     .request({
       method: 'GET',
       path: '/checks',
-      query: { page: 1, page_size: PAGE_SIZE, status: 'completed' },
+      query: { page: 1, page_size: PAGE_SIZE, status: 'completed', verifier: 'fact' },
     })
     .catch((err) => mapLenzError(z, err));
 
   const items = Array.isArray(result && result.items) ? result.items : [];
+  const details = await hydrateDetails(client, items, deadline);
+
   return items.map(asOutputItem).map((item) => {
     const row = isObject(item) ? item : {};
     const checkId = row.check_id || '';
+    const detail = details.get(checkId);
+    const finding = firstFactFinding(detail);
+    const fact = finding && isObject(finding.fact) ? finding.fact : {};
+    const suggestion = finding && isObject(finding.suggestion) ? finding.suggestion : {};
+    const url = row.url || fact.url || '';
+    const verificationId = row.verification_id || fact.verification_id || extractVerificationId(url) || checkId;
+    const rationale = (finding && finding.rationale) || '';
+
     const out = {
       id: checkId,
-      verification_id: checkId,
+      verification_id: verificationId,
       ...row,
-      claim: row.claim || '',
-      verdict: row.verdict || row.result || '',
-      confidence: row.confidence || '',
+      claim: row.claim || (finding && finding.statement) || '',
+      verdict: toLegacyVerdict(row.verdict || (finding && finding.verdict) || ''),
+      confidence: row.confidence || (finding && finding.confidence) || '',
       lenz_score: row.lenz_score ?? null,
-      key_finding: row.key_finding || '',
-      executive_summary: row.executive_summary || '',
-      suggested_rewrite: row.suggested_rewrite || '',
-      url: row.url || '',
+      key_finding: row.key_finding || rationale,
+      executive_summary: row.executive_summary || rationale,
+      suggested_rewrite: row.suggested_rewrite || suggestion.rewrite || '',
+      url,
       created_at: row.created_at || '',
       language: row.language || '',
     };

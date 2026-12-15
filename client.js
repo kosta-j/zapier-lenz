@@ -298,10 +298,11 @@ const lenzClient = (bundle) => {
   }
 
   if (!own('getCheck')) {
-    client.getCheck = async (checkId) =>
+    client.getCheck = async (checkId, options = {}) =>
       client.request({
         method: 'GET',
         path: `/checks/${encodeURIComponent(checkId)}`,
+        timeoutMs: options.timeoutMs ?? CALL_TIMEOUT_MS,
       });
   }
 

@@ -17,6 +17,7 @@ const {
 
 const MAX_STATEMENT_CHARS = 2000;
 const IN_FLIGHT_RETRY_DELAY_S = 45;
+const MIN_POLL_BUDGET_MS = 2000;
 
 // Every top-level key, present on every branch, so a Zapier Filter built
 // against the sample sees the same fields on a live run.
@@ -196,9 +197,21 @@ const perform = async (z, bundle) => {
     throw new z.errors.HaltedError('Claim text is required.');
   }
 
-  const statement = mappedText.slice(0, MAX_STATEMENT_CHARS);
+  const charCount = Array.from(mappedText).length;
+  if (charCount > MAX_STATEMENT_CHARS) {
+    const msg =
+      `Claim is ${charCount} characters and the limit is ${MAX_STATEMENT_CHARS}. ` +
+      'Shorten it or send a long document to Extract Claims or Review a Draft instead.';
+    if (isEditorTest) {
+      throw new z.errors.Error(msg, 'InvalidInput', 422);
+    }
+    throw new z.errors.HaltedError(msg);
+  }
+
+  const statement = mappedText;
   const client = lenzClient(bundle);
   const startedAt = Date.now();
+  const deadline = startedAt + CALL_TIMEOUT_MS;
   const handleError = (err) => {
     if (isEditorTest && ranOutOfBudget(err, startedAt)) return EDITOR_TIMED_OUT;
     return mapLenzError(z, err);
@@ -218,7 +231,15 @@ const perform = async (z, bundle) => {
   if (result === EDITOR_TIMED_OUT) return editorTimeoutSample();
 
   if (isInFlight(result) && typeof result.check_id === 'string' && result.check_id) {
-    result = await client.getCheck(result.check_id).catch(handleError);
+    const remainingMs = deadline - Date.now();
+    if (remainingMs < MIN_POLL_BUDGET_MS) {
+      if (isEditorTest) return editorTimeoutSample();
+      throw new z.errors.ThrottledError(
+        `Lenz is still checking this claim (Check ${result.check_id}). Retrying in ${IN_FLIGHT_RETRY_DELAY_S}s.`,
+        IN_FLIGHT_RETRY_DELAY_S,
+      );
+    }
+    result = await client.getCheck(result.check_id, { timeoutMs: remainingMs }).catch(handleError);
     if (result === EDITOR_TIMED_OUT) return editorTimeoutSample();
     if (isInFlight(result)) {
       if (isEditorTest) return editorTimeoutSample();
