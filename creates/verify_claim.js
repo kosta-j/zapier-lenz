@@ -145,13 +145,13 @@ const perform = async (z, bundle) => {
   const callbackUrl = z.generateCallbackUrl();
 
   // Canonical POST /check runs adaptive two-stage fact verification automatically
-  // (no `depth` or `source_url` parameter). `suggestRewrite: true` preserves
-  // `suggested_rewrite` on inaccurate findings.
+  // (no `depth` or `source_url` parameter). `suggestEdits: true` sends
+  // `suggest_edits: true` so `suggested_rewrite` is populated on inaccurate findings.
   const payload = {
     verifier: 'fact',
     wait: false,
     items: [{ statement: rawClaim }],
-    suggestRewrite: true,
+    suggestEdits: true,
     language: inputData.language || undefined,
     visibility: inputData.visibility || undefined,
     webhookUrl: callbackUrl,

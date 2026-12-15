@@ -43,7 +43,7 @@ function mockClient(overrides = {}) {
 }
 
 describe('creates.verify_claim', () => {
-  it('perform submits canonical POST /check (verifier: fact, wait: false, suggestRewrite: true) with callback URL and returns task_id', async () => {
+  it('perform submits canonical POST /check (verifier: fact, wait: false, suggestEdits: true) with callback URL and returns task_id', async () => {
     const client = mockClient({
       check: jest.fn().mockResolvedValue({ check_id: 'chk_123', verifier: 'fact', status: 'queued' }),
     });
@@ -61,7 +61,7 @@ describe('creates.verify_claim', () => {
         verifier: 'fact',
         wait: false,
         items: [{ statement: 'The Eiffel Tower is 330 metres tall.' }],
-        suggestRewrite: true,
+        suggestEdits: true,
         webhookUrl: 'https://auth-json-server.zapier-staging.com/echo',
         idempotencyKey: expect.stringMatching(/^[0-9a-f]{64}$/),
       }),
