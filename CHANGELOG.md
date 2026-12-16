@@ -3,6 +3,14 @@
 User-facing changes to the Lenz integration for Zapier. Build and release
 mechanics live in [README.md](README.md#building-and-pushing).
 
+## 4.2.0 (2026-12-16)
+
+### Features
+
+- Add `context` and `exclude_sources` on Review a Draft and `context` on Extract Claims (#113).
+- Migrate all operations to canonical `/api/v1/` endpoints, drop `assess` scope, and add Review `verifiers` filter (#114).
+- Send canonical `suggest_edits` on `POST /api/v1/check` (#115).
+
 ## 4.1.1 (2026-12-10)
 
 ### Features
