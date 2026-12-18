@@ -21,7 +21,7 @@
   },
   "devDependencies": {
     "jest": "^29.6.0",
-    "zapier-platform-cli": "^19.1.0"
+    "zapier-platform-cli": "^19.4.0"
   },
   "overrides": {
     "form-data": "4.0.6",
